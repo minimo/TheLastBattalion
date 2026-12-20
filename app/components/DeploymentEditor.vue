@@ -204,7 +204,7 @@ onUnmounted(() => { for (const animation of rollAnimations) animation.cancel() }
             <div class="type-head">
               <span>第{{ n + 1 }}中隊</span>
               <small>{{ c.squads.length }}/{{ COMPANY_MAX_SQUADS }}小隊 · {{ companyTotal(c.squads) }}人</small>
-              <span class="cost" title="この中隊の予算">{{ companyCost(c.squads).toLocaleString() }}</span>
+              <span class="cost" title="この中隊の配置費用">{{ companyCost(c.squads).toLocaleString() }}</span>
               <span class="company-actions">
                 <button class="wood-control add" :aria-label="`第${n + 1}中隊を外す`" @click="removeCompany(c.company)">×</button>
               </span>
@@ -226,7 +226,7 @@ onUnmounted(() => { for (const animation of rollAnimations) animation.cancel() }
                 <button class="wood-control remove" :aria-label="`第${n + 1}中隊の${unitNames[sq.type]}を外す`" @click="removeSquad(sq.index)">×</button>
               </div>
               <span class="add-types">
-                <button class="wood-control" v-for="type in UNIT_TYPES.filter(joinsCompany)" :key="type" :disabled="!canAddTo(c.company, type)" :title="`${unitNames[type]}の小隊を加える（予算 ${squadCost(type, SQUAD_SIZE[type])}）`" :aria-label="`第${n + 1}中隊に${unitNames[type]}の小隊を加える`" @click="addSquad(type, c.company)">＋{{ TYPE_MARK[type] }}</button>
+                <button class="wood-control" v-for="type in UNIT_TYPES.filter(joinsCompany)" :key="type" :disabled="!canAddTo(c.company, type)" :title="`${unitNames[type]}の小隊を加える（費用 ${squadCost(type, SQUAD_SIZE[type])}）`" :aria-label="`第${n + 1}中隊に${unitNames[type]}の小隊を加える`" @click="addSquad(type, c.company)">＋{{ TYPE_MARK[type] }}</button>
               </span>
             </div>
           </li>
@@ -240,8 +240,8 @@ onUnmounted(() => { for (const animation of rollAnimations) animation.cancel() }
             <div class="type-head">
               <span>{{ unitNames[type] }}</span>
               <small>{{ autoSquadsOf(type).length }}小隊 · {{ typeTotal(type) }}人</small>
-              <span v-if="autoSquadsOf(type).length" class="cost" :title="`${unitNames[type]}の予算`">{{ companyCost(autoSquadsOf(type)).toLocaleString() }}</span>
-              <button class="wood-control add" :disabled="!canAdd(type)" :title="shortage(type)" :aria-label="`${unitNames[type]}の小隊を加える（予算 ${squadCost(type, SQUAD_SIZE[type])}）`" @click="addSquad(type)">＋<span class="cost">{{ squadCost(type, SQUAD_SIZE[type]) }}</span></button>
+              <span v-if="autoSquadsOf(type).length" class="cost" :title="`${unitNames[type]}の配置費用`">{{ companyCost(autoSquadsOf(type)).toLocaleString() }}</span>
+              <button class="wood-control add" :disabled="!canAdd(type)" :title="shortage(type)" :aria-label="`${unitNames[type]}の小隊を加える（費用 ${squadCost(type, SQUAD_SIZE[type])}）`" @click="addSquad(type)">＋<span class="cost">{{ squadCost(type, SQUAD_SIZE[type]) }}</span></button>
             </div>
             <div class="squads">
               <div v-for="(sq, n) in autoSquadsOf(type)" :key="sq.index" class="squad-chip support">
@@ -269,9 +269,9 @@ onUnmounted(() => { for (const animation of rollAnimations) animation.cancel() }
             <span v-for="g in spending" :key="g.key" :class="g.key" :style="{ width: `${g.cost / budget * 100}%` }" :title="`${g.name} ${g.cost.toLocaleString()}`">{{ g.mark }}</span>
             <span class="rest" :class="{ warn: !reinforced }" :title="reinforced ? '使わなかった軍事費は、開戦後の増援に使われます' : 'この戦いは増援がないため、残した軍事費は使われません'">残り {{ (budget - spent).toLocaleString() }}</span>
           </div>
-          <span class="costs-label">兵士1人あたりの配置コスト</span>
-          <ul class="unit-costs" aria-label="兵士1人あたりの配置コスト">
-            <li v-for="type in UNIT_TYPES" :key="type" :title="`${unitNames[type]}1人あたりの配置コスト`"><i :class="groupOf(type)"></i>{{ TYPE_MARK[type] }}<span class="cost">{{ UNIT_COST[type] }}</span></li>
+          <span class="costs-label">兵士1人あたりの配置費用</span>
+          <ul class="unit-costs" aria-label="兵士1人あたりの配置費用">
+            <li v-for="type in UNIT_TYPES" :key="type" :title="`${unitNames[type]}1人あたりの配置費用`"><i :class="groupOf(type)"></i>{{ TYPE_MARK[type] }}<span class="cost">{{ UNIT_COST[type] }}</span></li>
           </ul>
         </div>
         <div class="deploy-actions">
@@ -334,9 +334,12 @@ button { margin: 0; padding: 6px 12px; font-size: 12px; cursor: pointer; }
 .squad-chip input { width: 42px; min-height: 24px; padding: 2px; text-align: center; font: 12px system-ui; font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
 .squad-chip input::-webkit-inner-spin-button, .squad-chip input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 footer { position: sticky; bottom: -8px; margin: 0 -12px -8px; padding: 12px; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; background: #eed8af; border-top: 1px solid #af8b5659; }
-/* 予算の札: 暗い札の数字は、どこでもその兵にかかる予算を表す。 */
+/* 費用の札: 暗い札の数字は、どこでもその兵の配置費用を表す。 */
 .cost { display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 8px; background: #4a3421; color: #f3dfb6; font: 10px/15px system-ui; font-variant-numeric: tabular-nums; letter-spacing: 0; text-shadow: none; vertical-align: 1px; }
 button .cost { background: #24130a; }
+/* 札の数字が配置費用だと分かるよう、数字の前に「費用」と添える（見出しのある下の一覧は数字だけ）。 */
+.cost::before { content: '費用'; margin-right: 3px; font-size: 9px; opacity: .8; }
+.unit-costs .cost::before { content: none; }
 .unit-costs { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-size: 11px; color: #6c5741; }
 .unit-costs .cost { margin-left: 2px; }
 .costs-label { display: block; margin-top: 6px; font-size: 10px; letter-spacing: .08em; color: #70502d; }
