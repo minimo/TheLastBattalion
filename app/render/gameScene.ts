@@ -13,6 +13,9 @@ import { CONSTRUCTION, STAMINA } from '~/game/battleConfig'
 import { isMounted } from '~/game/terrain'
 import { companyLeader, companyPosition, companySquads, orderDestination, placementArea, placementMap, previewCompanyRoute, squadPosition, squadRoute, type Battle } from '~/game/battle'
 import { createModelKit, FACTION, OCCLUDER_LAYER } from './three/models'
+import { DEFAULT_QUALITY, QUALITY, detailScale, pixelRatio, type Quality } from './performance/quality'
+import { createRenderProfile } from './renderProfile'
+import { createShadowSchedule } from './performance/shadows'
 import { createWorld } from './three/world'
 import { createVisionShade } from './three/visionShade'
 import { felledCells } from '../game/construction'
@@ -30,6 +33,7 @@ import { COMPANY_BANNER_SCALE, createArmyRenderer } from './three/army'
 import { createConstructionRenderer } from './three/constructions'
 
 interface GameSceneOptions {
+    quality?: Quality
     canvasEl: HTMLElement
     gameStore: ReturnType<typeof useGameStore>
     input: BattleInput
@@ -69,9 +73,10 @@ const membersCenter = (members: { x: number; y: number }[] | undefined) => membe
 /** 何も降らせないとき（題名の画面）。 */
 const NO_FALL = { rain: 0, snow: 0, sand: 0 }
 
-export async function createGameScene({ canvasEl, gameStore, input }: GameSceneOptions) {
+export async function createGameScene({ canvasEl, gameStore, input, quality = DEFAULT_QUALITY }: GameSceneOptions) {
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    let settings = QUALITY[quality]
+    let scale: number = settings.detail
     renderer.shadowMap.enabled = true
     renderer.shadowMap.type = THREE.PCFShadowMap
     renderer.toneMapping = THREE.ACESFilmicToneMapping
@@ -279,15 +284,16 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
     sun.position.set(LOGICAL_SIZE / 2, 0, LOGICAL_SIZE / 2).add(SUN_OFFSET)
     sun.target.position.set(LOGICAL_SIZE / 2, 0, LOGICAL_SIZE / 2)
     sun.castShadow = true
-    sun.shadow.mapSize.set(4096, 4096)
+    sun.shadow.mapSize.setScalar(settings.shadowSize)
     Object.assign(sun.shadow.camera, { left: -SHADOW_HALF, right: SHADOW_HALF, top: SHADOW_HALF, bottom: -SHADOW_HALF, near: 1, far: 2600 })
     /** 影の範囲を注視点へ寄せる。影の網目の大きさ単位で動かし、動かすたびに影の縁がちらつかないようにする。 */
-    const shadowTexel = SHADOW_HALF * 2 / 4096
     const followShadow = () => {
+        const shadowTexel = SHADOW_HALF * 2 / sun.shadow.mapSize.x
         const x = Math.round(controls.target.x / shadowTexel) * shadowTexel, z = Math.round(controls.target.z / shadowTexel) * shadowTexel
         sun.target.position.set(x, 0, z)
         sun.position.set(x, 0, z).add(SUN_OFFSET)
     }
+    const shadowSchedule = createShadowSchedule()
     sun.shadow.bias = -.0004
     sun.shadow.normalBias = 1.2
     scene.add(sky, sun, sun.target)
@@ -325,11 +331,18 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
     const toggleReveal = (event: KeyboardEvent) => { if (event.key === 'v' && !event.repeat) gameStore.revealEnemies = !gameStore.revealEnemies }
     if (import.meta.dev) window.addEventListener('keydown', toggleReveal)
     const army = createArmyRenderer(scene)
-    const armyView = { camera, light: sun, viewportHeight: canvasEl.clientHeight }
-    const renderTimings = { frameCpuMs: 0, simulationMs: 0, renderSubmitMs: 0 }
-    if (import.meta.dev) Object.assign(window, { __tlbRenderStats: () => ({
+    // ?guard=0 skips HD downloads. All distances use the new rig.
+    const guardHD = new URLSearchParams(window.location.search).get('guard') !== '0'
+    const armyView = {
+        camera, light: sun, viewportHeight: canvasEl.clientHeight, unitDistance: settings.unitDistance,
+        guardDetail: guardHD && quality !== 'low',
+    }
+    const renderTimings = { frameCpuMs: 0, simulationMs: 0, labelsMs: 0, armyMs: 0, renderSubmitMs: 0 }
+    const profile = import.meta.dev ? createRenderProfile(renderer) : undefined
+    if (import.meta.dev) Object.assign(window, { __tlbProfile: profile!.api, __tlbRenderStats: () => ({
         army: { ...army.stats }, ...renderTimings,
-        drawCalls: renderer.info.render.calls, triangles: renderer.info.render.triangles,
+        quality, pixelRatio: renderer.getPixelRatio(), shadowSize: sun.shadow.map?.width, detailScale: scale,
+        drawCalls: renderer.info.render.calls, triangles: renderer.info.render.triangles, shadowUpdated: sun.shadow.autoUpdate,
     }) })
     const constructions = createConstructionRenderer(kit, (x, y) => world.field.surfaceAt(x, y))
     /** 木を切り払った戦闘（戦い直したら木を戻す）。 */
@@ -338,11 +351,15 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
     /** 地面の高さ（完成した橋の上では床の高さ）。 */
     const surfaceAt = (x: number, y: number) => constructions.surfaceAt(x, y) ?? world.field.surfaceAt(x, y)
     /** 水に浸かる深さ（0〜1）: 水底が水面より下がるほど深い。凍った川は歩いて渡るので浸からない。 */
-    const wadeAt = world.theme.water.frozen ? undefined : (x: number, y: number) => Math.max(0, Math.min(1, -world.field.heightAt(x, y) / 1.2))
+    const wadeAt = (x: number, y: number) => Math.max(0, Math.min(1, -world.field.heightAt(x, y) / 1.2))
 
-    const project = (x: number, y: number, elevation = 0) => {
-        const point = new THREE.Vector3(x, surfaceAt(x, y) + elevation, y).project(camera)
-        return { x: (point.x + 1) * canvasEl.clientWidth / 2, y: (1 - point.y) * canvasEl.clientHeight / 2, visible: point.z > -1 && point.z < 1 && Math.abs(point.x) < 1.1 && Math.abs(point.y) < 1.1 }
+    // 旗を書き換えた直後に clientWidth を読むと、旗の数だけレイアウトが走る。
+    // カメラの投影行列と同時に更新する CSS ピクセル寸法を使う。
+    const canvasSize = new THREE.Vector2()
+    const screenPoint = new THREE.Vector3()
+    const project = (x: number, y: number, elevation = 0, ground = surfaceAt(x, y)) => {
+        const point = screenPoint.set(x, ground + elevation, y).project(camera)
+        return { x: (point.x + 1) * canvasSize.x / 2, y: (1 - point.y) * canvasSize.y / 2, visible: point.z > -1 && point.z < 1 && Math.abs(point.x) < 1.1 && Math.abs(point.y) < 1.1 }
     }
     // ---- ラベルの隠れ判定（地形や建物の後ろにあるラベルは出さない） ----
     const occlusionRay = new THREE.Raycaster()
@@ -376,10 +393,18 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
         return hits.some(hit => hit.distance > 4 && isShown(hit.object))
     }
     const isShown = (object: THREE.Object3D | null): boolean => !object || (object.visible && isShown(object.parent))
+    const hideLabel = (label: HTMLElement) => { if (!label.hidden) label.hidden = true }
+    const labelPoint = new THREE.Vector3()
     const placeLabel = (label: HTMLElement, x: number, y: number, h: number) => {
-        const p = project(x, y, h)
+        const ground = surfaceAt(x, y)
+        const p = project(x, y, h, ground)
+        if (!p.visible || isOccluded(labelPoint.set(x, ground + h, y))) {
+            hideLabel(label)
+            return false
+        }
         label.style.transform = `translate(-50%, -100%) translate(${p.x}px, ${p.y}px)`
-        label.hidden = !p.visible || isOccluded(new THREE.Vector3(x, surfaceAt(x, y) + h, y))
+        if (label.hidden) label.hidden = false
+        return true
     }
     const factionColor = (owner: Fort['owner']) => `#${FACTION[owner].toString(16).padStart(6, '0')}`
 
@@ -694,13 +719,30 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
     const resize = () => {
         const width = canvasEl.clientWidth, height = canvasEl.clientHeight
         if (!width || !height) return
-        renderer.setSize(width, height)
+        const ratio = pixelRatio(quality, window.devicePixelRatio)
+        // CSS が表示サイズを管理する。画質変更時の描画バッファの再確保は一度にまとめる。
+        if (width !== canvasSize.x || height !== canvasSize.y || ratio !== renderer.getPixelRatio()) {
+            renderer.setDrawingBufferSize(width, height, ratio)
+            canvasSize.set(width, height)
+        }
         const previousAspect = camera.aspect
         camera.aspect = width / height
         // Reserve room for the HUD without moving the orbit focus below the ground.
         camera.setViewOffset(width, height, 0, Math.round(height * .06), width, height)
         camera.updateProjectionMatrix()
         if (Math.abs(previousAspect - camera.aspect) > .01) resetCamera()
+        scale = detailScale(quality, height, camera.projectionMatrix.elements[5]!)
+        shadowSchedule.invalidate()
+    }
+    const setQuality = (level: Quality) => {
+        if (quality === level) return
+        quality = level
+        settings = QUALITY[level]
+        armyView.guardDetail = guardHD && quality !== 'low'
+        armyView.unitDistance = settings.unitDistance
+        sun.shadow.mapSize.setScalar(settings.shadowSize)
+        sun.shadow.needsUpdate = true
+        resize()
     }
     const observer = new ResizeObserver(resize)
     observer.observe(canvasEl)
@@ -714,7 +756,7 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
             fpsLabel.textContent = `${Math.round(fps.frames * 1000 / (now - fps.since))} FPS`
             fps.since = now; fps.frames = 0
         }
-        renderTimings.simulationMs = 0
+        renderTimings.simulationMs = renderTimings.labelsMs = renderTimings.armyMs = 0
         const delta = lastTime ? Math.min((now - lastTime) / 1000, .1) : 0
         lastTime = now
         if (mapReference !== gameStore.mapGrid) {
@@ -750,7 +792,7 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
             camera.lookAt(controls.target)
         }
         camera.updateMatrixWorld()
-        world.updateDetail(camera.position)
+        world.updateDetail(camera.position, scale, settings.grass)
         const weather = gameStore.status === 'title' || !gameStore.battle ? WEATHER_LOOK.clear : blendWeatherLook(gameStore.battle.weather, weatherLook)
         atmosphere.setWeather(weather)
         atmosphere.update(camera, getNightAlpha(gameStore.dayTime) * 2, gameStore.dayTime)
@@ -786,6 +828,7 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
             if (pickedCompany && !companySquads(battle, pickedCompany.id).some(squadShown)) input.selectCompany(null)
             const heads = companyHeads(battle)
             for (const c of camps) {
+                c.camp.updateDetail(camera.position, scale)
                 c.camp.update(animationTime)
                 if ('setNight' in c.camp) c.camp.setNight(night)
                 const text = String(Math.ceil(c.fort.hp))
@@ -793,6 +836,7 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
                 c.label.setAttribute('aria-label', `${c.fort.owner === 'player' ? '人間軍' : '魔王軍'}の本陣 耐久${text}`)
                 placeLabel(c.label, c.fort.core.x, c.fort.core.y, c.camp.labelHeight)
             }
+            const labelsStarted = profile ? performance.now() : 0
             // 部隊の旗を隊長の幟の上に置く。
             const alive = new Set<number>()
             const dragging = input.dragging.value
@@ -811,14 +855,20 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
             for (const squad of battle.squads) {
                 alive.add(squad.id)
                 const visual = squadLabels.get(squad.id) ?? makeSquadLabel(squad)
-                if (!squadShown(squad)) { visual.label.hidden = true; continue }
+                // 遠い中隊は中隊旗だけにする。小隊をドラッグ中か中隊を選択中なら小隊旗も残す。
+                const grouped = farCompanies.has(squad.companyId) && dragging !== squad.id
+                    && selectedCompany !== squad.companyId && !input.canSelectSquad(squad.id)
+                if (grouped || !squadShown(squad)) { hideLabel(visual.label); continue }
                 // 敵の人数・矢・疲れは分からない（戦闘が終われば公開する）。
                 const secret = squad.owner !== 'player' && !revealAll()
+                // 隊長の背の幟の少し上に掲げる。隊長が決まる前（開戦前の部隊編成の間）は部隊の兵の中心の上。
+                const leader = battle.byId.get(squad.leaderId)
+                // 敵の隊長が隠れていれば、見えている兵のところに掲げる。
+                const at = leader && leader.state !== 'dead' && armyFog.soldier(leader) ? leader : secret && squad.lastSeen ? squad.lastSeen : membersCenter(battle.members.get(squad.id)) ?? squad.center
+                if (!placeLabel(visual.label, at.x, at.y, bannerSpan(squad.type, !!leader && heads.has(leader.id))[1] + 2)) continue
                 const count = secret ? '' : String(squad.count)
                 if (visual.count.textContent !== count) visual.count.textContent = count
                 visual.label.classList.toggle('is-selected', input.selectedSquadId.value === squad.id)
-                // 中隊の小隊の旗は、押すとその中隊を選ぶ。
-                const locked = !input.canSelectSquad(squad.id)
                 visual.label.classList.toggle('is-hover', bannerHover === squad.id)
                 visual.label.classList.toggle('is-source', dragging === squad.id)
                 visual.label.classList.toggle('is-target', (input.hoverSquadId.value === squad.id && targeting) || (drop?.squadId === squad.id && dragging !== squad.id))
@@ -832,13 +882,6 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
                 if (visual.ammo.textContent !== shownAmmo) visual.ammo.textContent = shownAmmo
                 visual.label.classList.toggle('low-ammo', !secret && (squad.order === 'resupply' || tired || (squad.maxArrows > 0 && squad.arrows < squad.maxArrows * .25) || (squad.maxSupplies > 0 && squad.supplies === 0)))
                 visual.label.setAttribute('aria-label', `${squad.owner === 'player' ? '自軍' : '敵軍'} 第${squad.number}${TYPE_NAME[squad.type]}小隊${secret ? '' : ` ${count}人${ammoText ? ` ${ammoText}` : ''}`}`)
-                // 隊長の背の幟の少し上に掲げる。隊長が決まる前（開戦前の部隊編成の間）は部隊の兵の中心の上。
-                const leader = battle.byId.get(squad.leaderId)
-                // 敵の隊長が隠れていれば、見えている兵のところに掲げる。
-                const at = leader && leader.state !== 'dead' && armyFog.soldier(leader) ? leader : secret && squad.lastSeen ? squad.lastSeen : membersCenter(battle.members.get(squad.id)) ?? squad.center
-                placeLabel(visual.label, at.x, at.y, bannerSpan(squad.type, !!leader && heads.has(leader.id))[1] + 2)
-                // 遠い中隊の小隊の旗を隠す（中隊の旗が代わりに立つ）。中隊に入らない小隊（工兵・補給兵）の旗は残す。
-                if (locked && farCompanies.has(squad.companyId) && dragging !== squad.id && (selectedCompany === null || squad.companyId !== selectedCompany)) visual.label.hidden = true
             }
             squadLabels.forEach((v, id) => { if (!alive.has(id)) { v.label.remove(); squadLabels.delete(id) } })
             // 中隊の旗を中隊の小隊の幟の真ん中の上に掲げる。
@@ -848,10 +891,15 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
                 if (!squads.length) continue
                 aliveCompanies.add(company.id)
                 const visual = companyLabels.get(company.id) ?? makeCompanyLabel(company)
-                const shownSquads = squads.filter(squadShown)
-                if (!shownSquads.length) { visual.label.hidden = true; continue }
+                const shown = squads.find(squadShown)
+                if (!shown) { hideLabel(visual.label); continue }
                 // 敵の中隊の兵種と人数は分からない（戦闘が終われば公開する）。
                 const secret = company.owner !== 'player' && !revealAll()
+                // 中隊長の幟の上に掲げる（中隊長が決まる前は小隊の幟の真ん中の上）。敵の中隊長が隠れていれば、見えている小隊のところに掲げる。
+                const head = companyLeader(battle, company)
+                const seenAt = shown.lastSeen
+                const at = secret && !(head && armyFog.soldier(head)) && seenAt ? seenAt : companyPosition(battle, company)
+                if (!placeLabel(visual.label, at.x, at.y, COMPANY_LABEL_HEIGHT)) continue
                 const types = new Set(squads.map(sq => sq.type))
                 const marks = TYPE_ORDER.filter(t => types.has(t)).map(t => TYPE_MARK[t]).join('')
                 const name = secret ? `${company.number}中` : `${company.number}中${marks}`
@@ -865,16 +913,12 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
                 visual.label.classList.toggle('is-target', (input.hoverCompanyId.value === company.id && targeting) || (drop?.companyId === company.id && input.draggingCompany.value !== company.id))
                 visual.label.classList.toggle('compact', !farCompanies.has(company.id))
                 visual.label.setAttribute('aria-label', secret ? `敵軍 第${company.number}中隊` : `${company.owner === 'player' ? '自軍' : '敵軍'} 第${company.number}中隊（${TYPE_ORDER.filter(t => types.has(t)).map(t => TYPE_NAME[t]).join('・')}） ${squads.length}小隊 ${total}人`)
-                // 中隊長の幟の上に掲げる（中隊長が決まる前は小隊の幟の真ん中の上）。敵の中隊長が隠れていれば、見えている小隊のところに掲げる。
-                const head = companyLeader(battle, company)
-                const seenAt = shownSquads[0]!.lastSeen
-                const at = secret && !(head && armyFog.soldier(head)) && seenAt ? seenAt : companyPosition(battle, company)
-                placeLabel(visual.label, at.x, at.y, COMPANY_LABEL_HEIGHT)
             }
             companyLabels.forEach((v, id) => { if (!aliveCompanies.has(id)) { v.label.remove(); companyLabels.delete(id) } })
+            if (profile) renderTimings.labelsMs = performance.now() - labelsStarted
             // 敵の建設物は、一度認識したものだけを描く。
             const knownSites = revealAll() ? battle.constructions : battle.constructions.filter(site => isSiteKnown(site, 'player'))
-            constructions.update(knownSites)
+            const sitesChanged = constructions.update(knownSites)
             if (fellingBattle !== battle) { world.regrowTrees(); fellingBattle = battle }
             for (const site of knownSites) world.fellTrees(felledCells(site))
             if (constructions.group.children.length !== shadedPieces) { shadedPieces = constructions.group.children.length; visionShade.apply(constructions.group) }
@@ -884,21 +928,28 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
                 ?? (preview?.order === 'build' && preview.kind ? input.buildPreviewAt(preview.kind, input.worldMousePos.value) : null)
             constructions.preview(buildPlan)
             const ringed = new Set(input.selectedSquadId.value !== null ? [input.selectedSquadId.value] : selectedCompany !== null ? battle.companyById.get(selectedCompany)?.squadIds ?? [] : [])
-            armyView.viewportHeight = canvasEl.clientHeight
-            army.update(battle.soldiers, battle.arrows, battle.spentArrows, surfaceAt, animationTime, battle.time, ringed, new Set(battle.squads.map(sq => sq.leaderId)), new Set(heads.keys()), armyView, armyFog, wadeAt)
+            armyView.viewportHeight = canvasSize.y
+            army.update(battle.soldiers, battle.arrows, battle.spentArrows, surfaceAt, animationTime, battle.time, ringed, new Set(battle.squads.map(sq => sq.leaderId)), new Set(heads.keys()), armyView, armyFog, world.theme.water.frozen ? undefined : wadeAt)
+            renderTimings.armyMs = army.stats.updateMs
+            const moved = shadowSchedule.update(camera, sun, battle, gameStore.status, animationTime,
+                revealAll(), sitesChanged, army.stats.shadowSoldiers + battle.arrows.length, army.stats.matrixWrites + Number(army.stats.guardChanged))
+            if (moved) world.cullTrees?.(camera, SUN_OFFSET)
             updatePaths()
             updatePlacementOverlay()
             placementOverlay.preview(input.placementPreview())
         }
+        if (!visible) shadowSchedule.invalidate()
         pathOverlay.updateCamera()
+        profile?.begin(now)
         const renderStarted = performance.now()
         renderer.render(scene, camera)
         renderTimings.renderSubmitMs = performance.now() - renderStarted
         renderTimings.frameCpuMs = performance.now() - frameStarted
+        profile?.end(renderTimings)
         frame = requestAnimationFrame(animate)
     }
     frame = requestAnimationFrame(animate)
-    return { resetCamera, focusSquad, focusCompany, destroy() {
+    return { resetCamera, focusSquad, focusCompany, setQuality, destroy() {
         destroyed = true
         cancelAnimationFrame(frame)
         observer.disconnect()
@@ -923,6 +974,10 @@ export async function createGameScene({ canvasEl, gameStore, input }: GameSceneO
         pathOverlay.destroy(); placementOverlay.destroy(); army.destroy(); constructions.destroy()
         if (import.meta.dev) window.removeEventListener('keydown', toggleReveal)
         world.destroy(); kit.destroy(); visionShade.destroy(); sun.shadow.dispose(); atmosphere.destroy(); precipitation.destroy(); mist.destroy()
+        if (profile) {
+            profile.destroy()
+            for (const key of ['__tlbProfile', '__tlbRenderStats', '__tlbView', '__tlbStore']) Reflect.deleteProperty(window, key)
+        }
         environment.dispose(); renderer.dispose(); renderer.forceContextLoss()
         renderer.domElement.remove(); labels.remove(); fpsLabel.remove()
     } }

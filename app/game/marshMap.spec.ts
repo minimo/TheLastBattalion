@@ -39,7 +39,7 @@ describe('湿地', () => {
             expect(battle.forts).toHaveLength(2)
             const [a, b] = battle.forts
             const grid = battle.grid
-            const tiles = []
+            const tiles: number[] = []
             for (let y = PLAYABLE_GRID_MIN; y <= PLAYABLE_GRID_MAX; y++) for (let x = PLAYABLE_GRID_MIN; x <= PLAYABLE_GRID_MAX; x++) tiles.push(getPlayableTile(grid, x, y))
             const wet = (t: number) => t === TILE.MARSH || t === TILE.REEDS || t === TILE.REEDS_DENSE
             expect(tiles.filter(wet).length).toBeGreaterThan(tiles.length * .3)

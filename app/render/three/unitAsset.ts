@@ -37,8 +37,11 @@ export function createUnitAssetModel(asset: UnitAsset, name: string, faction: nu
         const geometry = new THREE.BufferGeometry()
         geometry.name = label
         geometry.setAttribute('position', new THREE.Float32BufferAttribute(part.positions, 3))
-        geometry.setAttribute('normal', new THREE.Float32BufferAttribute(part.normals, 3))
-        geometry.setAttribute('uv', new THREE.Float32BufferAttribute(part.uvs, 2))
+        // 34 bytes/vertex instead of 44. Keep linear HDR colour and joint positions at full precision.
+        const normals = Int16Array.from(part.normals, n => Math.round(n * 32767))
+        const uvs = Uint16Array.from(part.uvs, n => Math.round(n * 65535))
+        geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3, true))
+        geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2, true))
         // Blender exports linear colours. Do not apply an additional sRGB conversion.
         const colors = new Float32Array(part.colors.length * 3)
         part.colors.forEach((index, vertex) => {

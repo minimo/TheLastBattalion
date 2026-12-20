@@ -1885,7 +1885,11 @@ function think(battle: Battle, s: Soldier, squad: Squad, slot: Point | undefined
     let bestScore = Infinity
     let allies = 0, enemies = 0, ex = 0, ey = 0
     const sight2 = sight * sight
-    const count = battle.hash.collectNear(s.x, s.y, sight, nearToThink)
+    // 味方の人数を使うのは逃走・脱走の判定だけ。発生し得ない兵は敵だけを探す。
+    const canFlee = s.state !== 'flee' && s.id !== squad.leaderId && s.hp < s.maxHp * .35
+    const canDesert = s.owner === 'cpu' && s.id !== squad.leaderId && s.hp < s.maxHp * DESERTION.hpBelow
+        && squad.count < squad.size * DESERTION.squadBelow && DESERTION.types.includes(s.type)
+    const count = battle.hash.collectNear(s.x, s.y, sight, nearToThink, canFlee || canDesert ? undefined : enemyOf(s.owner))
     for (let k = 0; k < count; k++) {
         const o = nearToThink[k]!
         if (o === s) continue
@@ -1922,9 +1926,12 @@ function think(battle: Battle, s: Soldier, squad: Squad, slot: Point | undefined
         }
     }
     // 忠誠の低い魔王軍の兵は、部隊が減り、自分も傷ついて劣勢になると、部隊を見捨てて敵から逃げ出す。
-    if (deserts(battle, s, squad, allies, enemies)) { desert(battle, s, Math.atan2(s.x - ex / enemies, s.y - ey / enemies)); return }
+    if (canDesert && enemies > allies * DESERTION.odds && battle.random() < DESERTION.chance * (2 - s.courage)) {
+        desert(battle, s, Math.atan2(s.x - ex / enemies, s.y - ey / enemies))
+        return
+    }
     // 士気: 傷ついて劣勢なら退却する（臆病な個体ほど早い）。幟を持つ隊長は退かない。
-    if (s.state !== 'flee' && s.id !== squad.leaderId && s.hp < s.maxHp * .35 && enemies > allies * 1.6 + 2 && battle.random() > s.courage * .75) {
+    if (canFlee && enemies > allies * 1.6 + 2 && battle.random() > s.courage * .75) {
         s.state = 'flee'
         s.fleeTimer = 3 + battle.random() * 3
         s.targetId = -1
@@ -1940,14 +1947,6 @@ function think(battle: Battle, s: Soldier, squad: Squad, slot: Point | undefined
     if (s.targetId !== previous || s.constructionId !== previousSite) { s.pathGoal = ''; s.detour = 0 }
     // 持ち場まで直進できるかを、ここで判定しておく（毎ティック調べると重い）。
     if (goal) s.routeDirect = Math.hypot(goal.x - s.x, goal.y - s.y) < 60 ? isWalkableLine(battle, s.x, s.y, goal.x, goal.y) : isClearLine(battle, s.x, s.y, goal.x, goal.y)
-}
-
-/** 兵が部隊を見捨てて逃げ出すか（魔王軍の忠誠の低い兵種だけ。幟を持つ隊長は逃げない）。臆病な個体ほど逃げやすい。 */
-function deserts(battle: Battle, s: Soldier, squad: Squad, allies: number, enemies: number) {
-    if (s.owner !== 'cpu' || !DESERTION.types.includes(s.type) || s.id === squad.leaderId) return false
-    if (squad.count >= squad.size * DESERTION.squadBelow || s.hp >= s.maxHp * DESERTION.hpBelow) return false
-    if (enemies <= allies * DESERTION.odds) return false
-    return battle.random() < DESERTION.chance * (2 - s.courage)
 }
 
 /** 部隊を離れ、heading の向き（敵から離れる向き）へ逃げ出す。 */
@@ -2260,15 +2259,12 @@ const LARGEST_RADIUS = Math.max(...Object.values(UNIT_STATS).flatMap(army => Obj
 
 function separate(battle: Battle, s: Soldier) {
     const r = UNIT_STATS[s.owner][s.type].radius
+    const count = battle.hash.collectContacts(s, r + 3.5 + PIKEMAN.wallMargin, r + LARGEST_RADIUS + PIKEMAN.wallMargin, nearToSeparate)
+    if (!count) return
     const leaderId = battle.squadById.get(s.squadId)?.leaderId
     let px = 0, py = 0, wx = 0, wy = 0
-    const count = battle.hash.collectNear(s.x, s.y, r + 3.5 + PIKEMAN.wallMargin, nearToSeparate)
-    // 取り出した兵の大半は触れ合う距離の外にいるので、先に距離だけで弾く（触れ合う距離はいちばん大きい兵どうしでも reach まで）。
-    const reach = r + LARGEST_RADIUS + PIKEMAN.wallMargin, reach2 = reach * reach
     for (let k = 0; k < count; k++) {
         const o = nearToSeparate[k]!
-        const ox = s.x - o.x, oy = s.y - o.y
-        if (ox * ox + oy * oy >= reach2 || o === s) continue
         // 歩いている隊長は自分の部隊の兵には押されない（兵が道を譲る）。押し戻されると部隊ごと進めなくなる。
         if (s.id === leaderId && s.state === 'advance' && o.squadId === s.squadId) continue
         const pike = s.type === 'pikeman' || o.type === 'pikeman'
@@ -2301,13 +2297,12 @@ function separate(battle: Battle, s: Soldier) {
     const len = Math.hypot(px, py)
     if (len > limit) { px *= limit / len; py *= limit / len }
     // 味方との押し合いで、敵の槍兵の間合いの中へは押し込まれない。
-    const wallLength0 = Math.hypot(wx, wy)
-    if (wallLength0) {
-        const along = (px * wx + py * wy) / wallLength0
-        if (along < 0) { px -= wx / wallLength0 * along; py -= wy / wallLength0 * along }
+    const wallLength = Math.hypot(wx, wy)
+    if (wallLength) {
+        const along = (px * wx + py * wy) / wallLength
+        if (along < 0) { px -= wx / wallLength * along; py -= wy / wallLength * along }
     }
     const wallLimit = 4
-    const wallLength = Math.hypot(wx, wy)
     if (wallLength > wallLimit) { wx *= wallLimit / wallLength; wy *= wallLimit / wallLength }
     px += wx; py += wy
     const nx = Math.max(PLAYABLE_MIN, Math.min(PLAYABLE_MAX, s.x + px)), ny = Math.max(PLAYABLE_MIN, Math.min(PLAYABLE_MAX, s.y + py))

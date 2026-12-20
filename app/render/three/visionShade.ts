@@ -11,6 +11,24 @@ const DARK_DAY = .52, DARK_NIGHT = .36
 /** 戦場の端で、見えている明るさが視界の外の暗さへ変わる幅（px）。戦場の外はすべて視界の外。 */
 const EDGE_FADE = 24
 
+/** 視界の0/1マスクを横、縦の順に [1, 2, 1] でならす。端のマスを繰り返し、
+ * 3×3カーネルと同じ丸め結果になるよう、縦方向まで整数和のまま持つ。 */
+export function softenVision(mask: Uint8Array, out: Uint8Array, horizontal: Uint8Array, size: number) {
+    for (let row = 0; row < mask.length; row += size) {
+        const end = row + size - 1
+        for (let i = row; i <= end; i++) {
+            horizontal[i] = mask[i === row ? i : i - 1]! + 2 * mask[i]! + mask[i === end ? i : i + 1]!
+        }
+    }
+    for (let row = 0; row < mask.length; row += size) {
+        const above = row === 0 ? row : row - size
+        const below = row + size === mask.length ? row : row + size
+        for (let x = 0; x < size; x++) {
+            out[row + x] = (horizontal[above + x]! + 2 * horizontal[row + x]! + horizontal[below + x]!) * 255 / 16
+        }
+    }
+}
+
 /**
  * 視界の外の地形・木・建物を暗く沈める。自軍の視界の地図をテクスチャにして、該当する素材のシェーダーへ渡す。
  * 地図は更新のときだけ送り、前後の地図の間を時間で混ぜて境界をなめらかに動かす。
@@ -24,6 +42,7 @@ export function createVisionShade() {
         return texture
     }
     let previous = makeTexture(), next = makeTexture()
+    const horizontal = new Uint8Array(N * N)
     const uniforms = {
         visionPrevious: { value: previous }, visionNext: { value: next }, visionBlend: { value: 1 }, visionDark: { value: DARK_DAY }, visionReveal: { value: 0 },
         visionOrigin: { value: new THREE.Vector2((PLAYABLE_GRID_MIN - .5) * TILE_PX, (PLAYABLE_GRID_MIN - .5) * TILE_PX) },
@@ -80,15 +99,7 @@ export function createVisionShade() {
             uniforms.visionNext.value = next
             uniforms.visionBlend.value = first ? 1 : 0
             // 周りのマスとならして、マス目の角と小さな穴を目立たなくする。
-            const out = next.image.data as Uint8Array
-            for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-                let sum = 0
-                for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) {
-                    const a = Math.max(0, Math.min(N - 1, i + x)), b = Math.max(0, Math.min(N - 1, j + y))
-                    sum += mask[b * N + a]! * (x ? 1 : 2) * (y ? 1 : 2)
-                }
-                out[j * N + i] = sum * 255 / 16
-            }
+            softenVision(mask, next.image.data as Uint8Array, horizontal, N)
             next.needsUpdate = true
         },
         destroy() { previous.dispose(); next.dispose() },

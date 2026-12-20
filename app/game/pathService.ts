@@ -23,12 +23,20 @@ const DIR_X = DIRS.map(d => d[0]), DIR_Y = DIRS.map(d => d[1]), DIR_BASE = DIRS.
 const inside = (x: number, y: number) => x >= PLAYABLE_GRID_MIN && x <= PLAYABLE_GRID_MAX && y >= PLAYABLE_GRID_MIN && y <= PLAYABLE_GRID_MAX
 const index = (x: number, y: number) => (y - PLAYABLE_GRID_MIN) * W + x - PLAYABLE_GRID_MIN
 
+/** 同じ目的地へ向かう兵が、前の兵の探索を途中から続ける。確定済みのマスは1ビットずつ持つ。 */
+interface CostField {
+    cost: Float32Array
+    heap: number[]
+    done: Uint32Array
+}
+const settled = (field: CostField, cell: number) => (field.done[cell >>> 5]! & (1 << (cell & 31))) !== 0
+
 /**
  * 数千の兵士で経路を共有するための窓口。
  * 戦略目標（敵本陣の攻撃地点・自陣の集合地点）へは、no-life-kingのA*と同じ移動コスト
- * （getTileCost×坂の割り増し・8方向・斜めは角の柵を跨がない）で目的地からの累積コストを一度だけ計算し、
+ * （getTileCost×坂の割り増し・8方向・斜めは角の柵を跨がない）で目的地から必要な範囲まで累積コストを計算し、
  * 川を渡る速さが違うので、コスト場は徒歩と騎乗で別に持つ。
- * 各兵士の経路はそこから即座に辿る。臨時の目的地（追跡中の迂回など）はA*（findPath）を回数制限付きで使う。
+ * 既に探索した範囲の兵はそこから即座に経路を辿る。臨時の目的地（追跡中の迂回など）はA*（findPath）を回数制限付きで使う。
  * 経路配列は読み取り専用として複数の兵士が共有する。
  */
 export function createPathService(grid: number[][]) {
@@ -49,7 +57,7 @@ export function createPathService(grid: number[][]) {
         height[i] = getCellHeight(grid, x, y)
     }
     for (let y = PLAYABLE_GRID_MIN; y <= PLAYABLE_GRID_MAX; y++) for (let x = PLAYABLE_GRID_MIN; x <= PLAYABLE_GRID_MAX; x++) readCell(x, y)
-    /** 地形が変わるたびに増える版。古い版で作ったコスト場は、使うときに作り直す。 */
+    /** 地形が変わるたびに増える版。古い版で作った連結領域は使うときに作り直す。 */
     let version = 0
     /** 歩いて行き来できるマスのまとまりの番号（通れないマスは-1）と、いちばん大きいまとまり。地形が変わったら使うときに作り直す。 */
     const regions = new Int32Array(W * W)
@@ -101,7 +109,7 @@ export function createPathService(grid: number[][]) {
         const bottom = height[i + W]! + (height[i + W + 1]! - height[i + W]!) * tx
         return top + (bottom - top) * ty
     }
-    const fields = new Map<string, { goal: Point; cost: Partial<Record<Mobility, Float32Array>>; version: number }>()
+    const fields = new Map<string, { goal: Point; searches: Partial<Record<Mobility, CostField>> }>()
     const cache = new Map<string, Point[]>()
     const pending = new Map<string, { gx: number; gy: number; goal: Point; mobility: Mobility }>()
 
@@ -109,23 +117,27 @@ export function createPathService(grid: number[][]) {
      * 作ったコスト場（目的地のマスと移動の種類ごと）。コスト場は目的地のマスだけで決まるので、
      * 同じ地点へ向かう別の目標（同じ中隊の小隊など）は作り直さずに使い回す。地形が変わったら捨てる。
      */
-    const builtFields = new Map<string, Float32Array>()
+    const builtFields = new Map<string, CostField>()
     const buildField = (goal: Point, mobility: Mobility) => {
-        const key = `${mobility}:${Math.round(goal.x / TILE_PX)},${Math.round(goal.y / TILE_PX)}`
-        let cost = builtFields.get(key)
-        if (!cost) {
-            if (builtFields.size >= BUILT_FIELD_LIMIT) builtFields.clear()
-            builtFields.set(key, cost = computeField(goal, mobility))
-        }
-        return cost
-    }
-    /** 目的地から逆向きにDijkstra。cost[c] = cからゴールまでの最小コスト。 */
-    const computeField = (goal: Point, mobility: Mobility) => {
-        const route = routeCost[mobility]
-        const cost = new Float32Array(W * W).fill(Infinity)
         const gx = Math.round(goal.x / TILE_PX), gy = Math.round(goal.y / TILE_PX)
-        if (!inside(gx, gy)) return cost
+        const key = `${mobility}:${gx},${gy}`
+        const existing = builtFields.get(key)
+        if (existing) return existing
+        if (builtFields.size >= BUILT_FIELD_LIMIT) builtFields.clear()
+        const cost = new Float32Array(W * W).fill(Infinity)
         const heap: number[] = []
+        if (inside(gx, gy)) {
+            cost[index(gx, gy)] = 0
+            heap.push(index(gx, gy))
+        }
+        const field = { cost, heap, done: new Uint32Array(Math.ceil(W * W / 32)) }
+        builtFields.set(key, field)
+        return field
+    }
+    /** 目的地から逆向きにDijkstra。移動コストは正なので、出発マスの確定時に下り経路も確定している。 */
+    const expandField = (field: CostField, route: Float32Array, start: number) => {
+        const { cost, heap, done } = field
+        if (!heap.length || settled(field, start)) return
         const push = (k: number) => {
             heap.push(k)
             for (let i = heap.length - 1; i > 0;) {
@@ -151,13 +163,10 @@ export function createPathService(grid: number[][]) {
             }
             return top
         }
-        cost[index(gx, gy)] = 0
-        push(index(gx, gy))
-        const done = new Uint8Array(W * W)
         while (heap.length) {
             const k = pop()
-            if (done[k]) continue
-            done[k] = 1
+            if (settled(field, k)) continue
+            done[k >>> 5] = done[k >>> 5]! | (1 << (k & 31))
             // 戦場の全マスを8方向に調べるので、マスの番号のまま計算する（配列の分解や座標への戻しを挟まない）。
             const kx = k % W, ky = (k - kx) / W
             for (let d = 0; d < 8; d++) {
@@ -165,14 +174,15 @@ export function createPathService(grid: number[][]) {
                 const lx = kx + dx, ly = ky + dy
                 if (lx < 0 || lx >= W || ly < 0 || ly >= W) continue
                 const c = ly * W + lx
-                if (done[c] || !Number.isFinite(route[c]!)) continue
+                if (settled(field, c) || !Number.isFinite(route[c]!)) continue
                 // c → n の斜め移動が角の通行不可セルを跨がないこと（findPathと同じ規則）
                 if (dx !== 0 && dy !== 0 && (!Number.isFinite(route[c - dx]!) || !Number.isFinite(route[c - dy * W]!))) continue
                 const next = cost[k]! + stepCost(route, c, k, DIR_BASE[d]!)
                 if (next < cost[c]!) { cost[c] = next; push(c) }
             }
+            // 次の兵がこのマスを経由できるよう、周囲への更新を済ませてから中断する。
+            if (k === start) break
         }
-        return cost
     }
 
     /** コスト場を下りながら経路を作り、findPathと同様に同方向の中間点を省く。 */
@@ -210,9 +220,9 @@ export function createPathService(grid: number[][]) {
     }
 
     return {
-        /** 戦略目標を登録する。コスト場は初めて経路を求めたときに作り、以後この目標への経路は即座に返る。 */
+        /** 戦略目標を登録する。コスト場は初めて経路を求めたときに作る。 */
         addGoal(goalKey: string, goal: Point) {
-            if (!fields.has(goalKey)) fields.set(goalKey, { goal: { ...goal }, cost: {}, version })
+            if (!fields.has(goalKey)) fields.set(goalKey, { goal: { ...goal }, searches: {} })
         },
         /** 建設物の完成・破壊でマスの地形が変わったら読み直す。コスト場は使うときに順次作り直す。 */
         refresh(cells: { gx: number; gy: number }[]) {
@@ -221,6 +231,8 @@ export function createPathService(grid: number[][]) {
             cache.clear()
             pending.clear()
             builtFields.clear()
+            // 再利用しない目標にも、変更前の探索キューとコスト場を残さない。
+            for (const field of fields.values()) field.searches = {}
         },
         /** ワールド座標が立ち止まれる陸地（川・柵でない）か。布陣・集合地点・直進できるかの判定に使う。 */
         passable(x: number, y: number) {
@@ -263,10 +275,10 @@ export function createPathService(grid: number[][]) {
             if (hit) return hit
             if (cache.size > CACHE_LIMIT) cache.clear()
             const field = fields.get(goalKey)
-            if (field && field.version !== version) { field.cost = {}; field.version = version }
             if (field) {
-                const cost = field.cost[mobility] ??= buildField(field.goal, mobility)
-                const path = trace(cost, routeCost[mobility], gx, gy, field.goal) ?? [{ x: gx * TILE_PX, y: gy * TILE_PX }, { ...field.goal }]
+                const search = field.searches[mobility] ??= buildField(field.goal, mobility)
+                if (inside(gx, gy)) expandField(search, routeCost[mobility], index(gx, gy))
+                const path = trace(search.cost, routeCost[mobility], gx, gy, field.goal) ?? [{ x: gx * TILE_PX, y: gy * TILE_PX }, { ...field.goal }]
                 cache.set(key, path)
                 return path
             }

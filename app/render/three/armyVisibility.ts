@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { UNIT_LOD } from '../performance/lod'
 import type { Soldier } from '../../types/game'
 
 export interface ArmyView {
@@ -8,14 +9,12 @@ export interface ArmyView {
     viewportHeight: number
     /** Receiver floor; the game's walkable surfaces are at or above zero. */
     shadowFloor?: number
+    unitDistance?: number
+    /** Enables the two shared close-up levels. The base rig is always available. */
+    guardDetail?: boolean
 }
 
 export const ARMY_CELL_SIZE = 96
-export const SHADOW_ENTER_DISTANCE = 850
-export const SHADOW_EXIT_DISTANCE = 950
-const SHADOW_ENTER_PIXELS = 6
-const SHADOW_EXIT_PIXELS = 4
-
 interface Cell { bounds: THREE.Box3; frame: number; screen: boolean; shadow: boolean; insideFar: boolean }
 
 /** Cells are only a broad phase; they never create extra draw calls. Includes corpses. */
@@ -26,6 +25,8 @@ export function createArmyVisibility() {
     const frustum = new THREE.Frustum(), projection = new THREE.Matrix4()
     const cameraPosition = new THREE.Vector3(), lightDirection = new THREE.Vector3(), target = new THREE.Vector3()
     const sphere = new THREE.Sphere(), swept = new THREE.Box3(), point = new THREE.Vector3()
+    let enterDistance: number = UNIT_LOD.enter, exitDistance: number = UNIT_LOD.exit
+    let nearestCell = Infinity
     let frame = 0, view: ArmyView | undefined, floor = 0
     const shadowState = new WeakMap<Soldier, { frame: number; enabled: boolean }>()
 
@@ -44,7 +45,10 @@ export function createArmyVisibility() {
     return {
         prepare(soldiers: Soldier[], heightAt: (x: number, y: number) => number, time: number,
             radiusOf: (s: Soldier) => number, nextView?: ArmyView) {
+            nearestCell = Infinity
             frame++; view = nextView; floor = nextView?.shadowFloor ?? 0
+            enterDistance = UNIT_LOD.enter * (view?.unitDistance ?? 1)
+            exitDistance = UNIT_LOD.exit * (view?.unitDistance ?? 1)
             if (grounds.length < soldiers.length) {
                 grounds = new Float64Array(soldiers.length * 2)
                 centers = new Float64Array(soldiers.length * 2)
@@ -64,7 +68,7 @@ export function createArmyVisibility() {
                 const ground = heightAt(s.x, s.y)
                 grounds[i] = ground
                 const sink = s.state === 'dead' ? Math.max(0, time - s.deathTime - 5) * 2.2 : 0
-                const y = ground + .2 - sink
+                const y = ground + .025 - sink
                 centers[i] = y
                 // -Infinity deathTime marks soldiers removed immediately by the simulation.
                 if (!Number.isFinite(y) || !view) continue
@@ -80,7 +84,9 @@ export function createArmyVisibility() {
             for (const [key, cell] of cells) {
                 if (cell.frame !== frame) { cells.delete(key); continue }
                 cell.screen = frustum.intersectsBox(cell.bounds)
-                const tooFar = cell.bounds.distanceToPoint(cameraPosition) > SHADOW_EXIT_DISTANCE
+                const distance = cell.bounds.distanceToPoint(cameraPosition)
+                if (cell.screen) nearestCell = Math.min(nearestCell, distance)
+                const tooFar = distance > exitDistance
                 cell.shadow = !tooFar && shadowIntersects(cell.bounds)
                 // Whole cells inside a wide overview need neither per-soldier plane tests nor shadow checks.
                 cell.insideFar = cell.screen && (tooFar || !view?.light.castShadow) && frustum.planes.every(plane => {
@@ -91,6 +97,10 @@ export function createArmyVisibility() {
             }
         },
         ground(index: number) { return grounds[index]! },
+        baseY(index: number) { return centers[index]! },
+        get nearestCell() { return nearestCell },
+        distanceSquared(center: THREE.Vector3) { return cameraPosition.distanceToSquared(center) },
+        onScreen(center: THREE.Vector3, radius: number) { return frustum.intersectsSphere(sphere.set(center, radius)) },
         get cellCount() { return cells.size },
         /** 0: culled, 1: visible without shadow, 2: shadow caster (possibly offscreen). */
         classify(s: Soldier, index: number, radius: number, height: number): 0 | 1 | 2 {
@@ -104,14 +114,14 @@ export function createArmyVisibility() {
             const visible = cell.screen && frustum.intersectsSphere(sphere)
             const state = shadowState.get(s)
             const previous = state?.frame === frame - 1 && state.enabled
-            const distance = previous ? SHADOW_EXIT_DISTANCE : SHADOW_ENTER_DISTANCE
+            const distance = previous ? exitDistance : enterDistance
             const elements = view.camera.matrixWorldInverse.elements
             const depth = -(elements[2]! * s.x + elements[6]! * y + elements[10]! * s.y + elements[14]!)
             const perspective = view.camera.projectionMatrix.elements[15] === 0
             const pixels = height * view.camera.projectionMatrix.elements[5]! * view.viewportHeight
                 / (2 * (perspective ? Math.max(1, depth) : 1))
             const shadow = view.light.castShadow && cameraPosition.distanceToSquared(sphere.center) <= distance * distance
-                && pixels >= (previous ? SHADOW_EXIT_PIXELS : SHADOW_ENTER_PIXELS)
+                && pixels >= (previous ? UNIT_LOD.exitPixels : UNIT_LOD.enterPixels)
             if (state) { state.frame = frame; state.enabled = shadow }
             else shadowState.set(s, { frame, enabled: shadow })
             if (shadow && (visible || cell.shadow && shadowIntersects(sphere.getBoundingBox(bounds)))) return 2

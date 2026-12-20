@@ -8,6 +8,8 @@ import bpy
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from unit_detail import finish
+from unit_distance import silhouettes
 from unit_surfaces import ATLAS_MEAN, ATLAS_SIZE, CELL_MARGIN, DENSITY, GRID, SURFACES, WHITE_UV, cell_rect
 
 args = argparse.ArgumentParser()
@@ -40,8 +42,11 @@ def linear(value):
     channel = [(value >> shift & 255) / 255 for shift in (16, 8, 0)]
     return [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in channel]
 
+temporary_meshes = []
+
 def read_mesh(obj, evaluated):
     mesh = bpy.data.meshes.new_from_object(evaluated)
+    temporary_meshes.append(mesh)
     mesh.calc_loop_triangles()
     transform = root.matrix_world.inverted() @ evaluated.matrix_world
     assert transform.to_3x3().determinant() > 0, f"Apply mirrored transforms first: {obj['tlb_role']}"
@@ -80,6 +85,18 @@ def surface_of(mesh, polygon):
     assert name in SURFACES, f'Unknown palette entry: {name}'
     return name
 
+surface_names = {}
+
+def generated_mesh(part):
+    """Temporary game-space mesh, without attaching objects or changing the study."""
+    mesh = bpy.data.meshes.new('export ' + part.role)
+    mesh.from_pydata(part.vertices, [], part.faces)
+    temporary_meshes.append(mesh)
+    mesh.calc_loop_triangles()
+    surface_names[mesh] = part.materials
+    return mesh, [Vector(p) for p in part.vertices]
+
+
 def face_normal(points, polygon):
     """Newell's method; exact for the non-planar quads of tapered limbs."""
     n = Vector()
@@ -103,7 +120,7 @@ def export_parts(variant, detailed):
         pivot = Vector(parts[role]['game_pivot'])
         polygons = list(mesh.polygons)
         area_normals = [face_normal(points, p) for p in polygons]
-        names = [surface_of(mesh, p) for p in polygons]
+        names = surface_names.get(mesh) or [surface_of(mesh, p) for p in polygons]
         around = [[] for _ in points]
         for index, polygon in enumerate(polygons):
             for vertex in polygon.vertices: around[vertex].append(index)
@@ -135,7 +152,11 @@ def export_parts(variant, detailed):
         for axis, members in islands:
             cell = SURFACES[names[members[0]]][0]
             vertices = {v for m in members for v in polygons[m].vertices}
-            if cell == 'white':
+            if not detailed:
+                # One sample per material. A distant limb covers only a few pixels.
+                u, v, right, top = cell_rect(cell)
+                for vertex in vertices: uv_of[(members[0], vertex)] = ((u + right) / 2, (v + top) / 2)
+            elif cell == 'white':
                 for v in vertices: uv_of[(members[0], v)] = WHITE_UV
             else:
                 flat = {v: project(axis, points[v]) for v in vertices}
@@ -149,9 +170,9 @@ def export_parts(variant, detailed):
                 for v, (a, b) in flat.items():
                     uv_of[(members[0], v)] = (start_u + (a - low_u) * scale, start_v + (b - low_v) * scale)
 
-        # Keep the same UVs on the editable mesh, so the viewport shows what the game will.
+        # Only props retain the topology of the original study.
         source = parts[role].data
-        if detailed and len(source.polygons) == len(polygons):
+        if detailed and args.prop and len(source.polygons) == len(polygons):
             layer = source.uv_layers.get('Atlas') or source.uv_layers.new(name='Atlas')
             for index, polygon in enumerate(source.polygons):
                 for corner in polygon.loop_indices:
@@ -159,8 +180,6 @@ def export_parts(variant, detailed):
         positions, normals, uvs, colors, shades, indices, unique = [], [], [], [], [], [], {}
         shade_cache = {}
         for triangle in mesh.loop_triangles:
-            # Decimation can flatten a triangle; the authored meshes must not contain any.
-            if not detailed and triangle.area <= 1e-10: continue
             assert triangle.area > 1e-10, f'Degenerate triangle in {role}'
             face = triangle.polygon_index
             name = names[face]
@@ -168,7 +187,7 @@ def export_parts(variant, detailed):
                 palette_ids[name] = len(palette)
                 palette.append({'name': name, 'linear': rounded(linear(SURFACES[name][1]), 6)})
             cell = SURFACES[name][0]
-            limit = math.cos(math.radians(SMOOTH_ANGLE.get(cell, SMOOTH_ANGLE_DEFAULT)))
+            limit = math.cos(math.radians(SMOOTH_ANGLE.get(cell, SMOOTH_ANGLE_DEFAULT))) if detailed else -1
             own = area_normals[face].normalized()
             for corner in triangle.loops:
                 vertex = mesh.loops[corner].vertex_index
@@ -194,33 +213,33 @@ def export_parts(variant, detailed):
         print(role, len(indices) // 3, 'triangles,', len(colors), 'vertices')
     return result
 
+if not args.prop:
+    for role, (mesh, points) in meshes.items():
+        materials = [surface_of(mesh, face) for face in mesh.polygons]
+        meshes[role] = generated_mesh(finish(args.output, role, mesh, points, materials))
+
 asset['parts'] = export_parts(meshes, True)
 asset['triangles'] = sum(len(p['indices']) // 3 for p in asset['parts'])
 
 # An archer shows either its aiming parts or its carrying ones, so the budget counts what is on screen.
-shown = sum(len(p['indices']) // 3 for p in asset['parts'] if p['role'] != 'carry')
+def triangles(omitted):
+    return sum(len(p['indices']) // 3 for p in asset['parts'] if p['role'] not in omitted)
+
+shown = triangles({'carry'})
+if 'carry' in parts:
+    shown = max(shown, triangles({'weapon', 'nock'}))
 assert shown <= args.max_triangles, f'Over budget: {shown}'
 
-def decimated(role, ratio):
-    """The part with its triangles reduced. A temporary object carries the modifier; the source mesh is untouched."""
-    source = parts[role]
-    temporary = source.copy()
-    scene.collection.objects.link(temporary)
-    modifier = temporary.modifiers.new('LOD', 'DECIMATE')
-    modifier.decimate_type = 'COLLAPSE'; modifier.ratio = ratio
-    depsgraph.update()
-    result = read_mesh(source, temporary.evaluated_get(depsgraph))
-    bpy.data.objects.remove(temporary, do_unlink=True)
-    depsgraph.update()
-    return result
-
 if args.lod_triangles:
-    # Far away an archer always shows the carried pose, so its aiming parts are left out.
-    far_roles = [r for r in parts if not ('carry' in parts and r in ('weapon', 'nock'))]
-    far_total = sum(len(meshes[r][0].loop_triangles) for r in far_roles)
-    ratio = min(1, args.lod_triangles / far_total)
-    asset['lod'] = export_parts({r: decimated(r, ratio) for r in far_roles}, False)
-    print('LOD', sum(len(p['indices']) // 3 for p in asset['lod']), 'triangles,', sum(len(p['colors']) for p in asset['lod']), 'vertices')
+    top = max(point.y for point in meshes['body'][1])
+    far = silhouettes(args.output, parts, top)
+    asset['lod'] = export_parts({role: generated_mesh(part) for role, part in far.items()}, False)
+    count = sum(len(p['indices']) // 3 for p in asset['lod'])
+    assert count <= args.lod_triangles, f'LOD over budget: {count}'
+    print('LOD', count, 'triangles,', sum(len(p['colors']) for p in asset['lod']), 'vertices')
 output = ROOT / f'app/render/three/assets/{args.output}.json'
 output.write_text(json.dumps(asset, separators=(',', ':')) + '\n')
 print('Exported', shown, 'shown of', asset['triangles'], 'triangles,', sum(len(p['colors']) for p in asset['parts']), 'vertices,', output.stat().st_size // 1024, 'KiB')
+
+for mesh in temporary_meshes:
+    bpy.data.meshes.remove(mesh)

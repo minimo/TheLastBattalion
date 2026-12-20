@@ -54,7 +54,13 @@ export function createAtmosphere(scene: THREE.Scene, initial: MapTheme['sky']) {
             moonDirection: { value: new THREE.Vector3(1, 0, 0) }, moonColor: { value: new THREE.Color() }, moonGlow: { value: new THREE.Color() }, moon: { value: 0 },
             sunDirection: { value: new THREE.Vector3(1, 0, 0) }, sunColor: { value: new THREE.Color() }, sunGlow: { value: new THREE.Color() }, sunUp: { value: 0 },
         },
-        vertexShader: 'varying vec3 direction; void main() { direction = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        vertexShader: `
+            varying vec3 direction;
+            void main() {
+                direction = position;
+                vec4 clip = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                gl_Position = clip.xyww;
+            }`,
         fragmentShader: `
             varying vec3 direction; uniform float night; uniform vec3 horizon;
             uniform vec3 dayZenith; uniform vec3 nightZenith; uniform vec3 dayCloud; uniform vec3 nightCloud; uniform float cloudAmount; uniform float overcast;
@@ -100,7 +106,9 @@ export function createAtmosphere(scene: THREE.Scene, initial: MapTheme['sky']) {
             }`,
     })
     const sky = new THREE.Mesh(geometry, material)
-    sky.frustumCulled = false; sky.renderOrder = -10
+    // Draw at far depth after opaque terrain, before transparent water and haze.
+    // Early depth rejection skips the atmospheric shader behind the landscape.
+    sky.frustumCulled = false; sky.renderOrder = 20
     scene.add(sky)
     const u = material.uniforms
     let hasMoon = false, hasSun = false, fogDensity = initial.fog

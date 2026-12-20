@@ -13,7 +13,7 @@ const SNOW_COVER = {
     color: 0xe6ecf0,
     slope: [.72, .9], scale: .012, shore: [.5, 4],
     rise: 45, mountainSlope: [.45, .7], high: [20, 220],
-}
+} as const
 
 /** 雪の積もり具合（0〜1）。積雪の進み具合（WeatherState の snow）から決める。 */
 export function snowCoverOf(progress: number) {
@@ -25,7 +25,7 @@ export function snowCoverOf(progress: number) {
 export const snowCover = { value: 0 }
 
 /** 地面の素材に積雪を描き足す。 */
-export function applySnowCover(material: THREE.MeshStandardMaterial) {
+export function applySnowCover(material: THREE.MeshLambertMaterial | THREE.MeshStandardMaterial) {
     const cover = snowCover
     const color = { value: new THREE.Color(SNOW_COVER.color) }
     const before = material.onBeforeCompile.bind(material)
@@ -111,7 +111,7 @@ export function applyBranchSnow(material: THREE.MeshStandardMaterial) {
  * 陣地・城・拠点・橋などの部材に積雪を描き足す。屋根や床のように上を向いた面に積もり、高い所にあるものほど早く白くなる。
  * place: 雪が積もる順番（枯れ木の中での高さと同じ尺度。大きいほど早い）。
  */
-export function applySurfaceSnow(material: THREE.MeshStandardMaterial, place = SURFACE_SNOW_PLACE) {
+export function applySurfaceSnow(material: THREE.MeshLambertMaterial | THREE.MeshStandardMaterial, place = SURFACE_SNOW_PLACE) {
     applyTopSnow(material, 'surfaceSnow', place)
 }
 
@@ -119,7 +119,7 @@ export function applySurfaceSnow(material: THREE.MeshStandardMaterial, place = S
 const SURFACE_SNOW_PLACE = .6
 
 /** 上を向いた面に積もる雪。place がなければ、部品ごとの値 snowPlace から順番と立つ高さを受け取る。 */
-function applyTopSnow(material: THREE.MeshStandardMaterial, name: string, place?: number) {
+function applyTopSnow(material: THREE.MeshLambertMaterial | THREE.MeshStandardMaterial, name: string, place?: number) {
     const before = material.onBeforeCompile.bind(material)
     const key = material.customProgramCacheKey()
     material.customProgramCacheKey = () => `${key}:${name}`

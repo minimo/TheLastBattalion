@@ -1,46 +1,81 @@
 import * as THREE from 'three'
+import { detailLevel, LOD } from '../performance/lod'
 import { MAP_MIN, MAP_MAX, MESH_STEP, type Heightfield } from './heightfield'
 import { createLandscape, LANDSCAPE_RADIUS, TERRAIN_CENTER, smooth } from './landscape'
 import type { MapTheme } from './mapTheme'
 
 /**
- * 地面の区画の一辺（網目の数）と、粗い網に切り替えるカメラからの距離（px）。
+ * 地面の区画の一辺（網目の数）。
  * 網目は細かく（MESH_STEP）、戦場を見渡すと1つが画面の1画素より小さくなって描画が重いので、遠い区画は網目を1つおきに間引く。
  */
 const TERRAIN_CHUNK = 64
-const TERRAIN_COARSE_DISTANCE = 1300, TERRAIN_COARSE_MARGIN = 60
-/** 区画の縁から下へ垂らす面の高さ（px）。細かい区画と粗い区画の境目で、頂点の高さの違いからできる隙間をふさぐ。 */
-const TERRAIN_SKIRT = 8
+
+/**
+ * 区画の外周は粗い網でも全頂点を通る。辺の中点を間引いた三角形だけを分割し、
+ * 隣の区画の詳細度にかかわらず継ぎ目を閉じる。各間隔は1または2。
+ */
+export function terrainIndices(xs: number[], ys: number[], size: number) {
+    const indices: number[] = []
+    const triangle = (a: number, b: number, c: number, splitAB: boolean, splitAC: boolean) => {
+        if (splitAB) {
+            const mid = (a + b) / 2
+            indices.push(mid, b, c)
+            b = mid
+        }
+        if (splitAC) {
+            const mid = (a + c) / 2
+            indices.push(mid, b, c)
+            c = mid
+        }
+        indices.push(a, b, c)
+    }
+    for (let j = 1; j < ys.length; j++) for (let i = 1; i < xs.length; i++) {
+        const x = xs[i - 1]!, y = ys[j - 1]!, dx = xs[i]! - x, dy = ys[j]! - y
+        const p = y * size + x, q = p + dx, r = p + size * dy, t = r + dx
+        if (dx === 1 && dy === 1) indices.push(p, r, q, t, q, r)
+        else {
+            triangle(p, r, q, dy === 2 && i === 1, dx === 2 && j === 1)
+            triangle(t, q, r, dy === 2 && i === xs.length - 1, dx === 2 && j === ys.length - 1)
+        }
+    }
+    return indices
+}
 
 /** Shared world coordinates and normals prevent a visible join around the battlefield. */
 export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<typeof createLandscape>, material: THREE.Material, ground: MapTheme['ground']) {
-    const make = () => ({ positions: [] as number[], normals: [] as number[], colors: [] as number[], uvs: [] as number[], indices: [] as number[] })
+    const make = () => ({ positions: [] as number[], normals: [] as number[], colors: [] as number[], indices: [] as number[] })
     type Buffers = ReturnType<typeof make>
     const green = new THREE.Color(ground.base), dry = new THREE.Color(ground.patch), rock = new THREE.Color(ground.rock), sand = new THREE.Color(ground.shore)
     const crest = ground.crest && { ...ground.crest, color: new THREE.Color(ground.crest.color) }
     const color = new THREE.Color(), normal = new THREE.Vector3()
     const vertex = (buffers: Buffers, x: number, y: number) => {
         const h = landscape.heightAt(x, y)
-        const dx = landscape.heightAt(x + 2, y) - landscape.heightAt(x - 2, y)
-        const dy = landscape.heightAt(x, y + 2) - landscape.heightAt(x, y - 2)
-        normal.set(-dx, 4, -dy).normalize()
+        const east = landscape.heightAt(x + 2, y), west = landscape.heightAt(x - 2, y)
+        const north = landscape.heightAt(x, y - 2), south = landscape.heightAt(x, y + 2)
+        normal.set(west - east, 4, north - south).normalize()
         const slope = 1 - normal.y
-        const meadow = smooth(-.55, .55, landscape.noise(x * .008, y * .008))
+        // 法線用の標高を再利用し、谷筋を暗く、稜線を少し明るくする。
+        const hollow = Math.max(-.5, Math.min(1, east + west + north + south - 4 * h))
+        const patch = landscape.noise(x * .022, y * .022)
+        const meadow = smooth(-.76, .76, landscape.noise(x * .004 + patch * .14, y * .004) + patch * .38 - hollow * .18)
         color.copy(green).lerp(dry, meadow * ground.patchAmount)
         if (crest) color.lerp(crest.color, smooth(crest.from, crest.to, h) * crest.amount)
-        color.lerp(rock, Math.max(smooth(.07, .32, slope), smooth(90, 310, h) * .8))
-        if (h < 7) color.lerp(sand, 1 - smooth(0, 7, h))
-        color.multiplyScalar(.92 + .1 * landscape.noise(x * .029, y * .029))
-        buffers.positions.push(x, h, y); buffers.normals.push(normal.x, normal.y, normal.z)
-        buffers.colors.push(color.r, color.g, color.b)
-        buffers.uvs.push((x - MAP_MIN) / (MAP_MAX - MAP_MIN), (y - MAP_MIN) / (MAP_MAX - MAP_MIN))
+        color.lerp(rock, Math.max(smooth(.06, .31, slope + patch * .04), smooth(90, 310, h) * .8))
+        if (h < 9) color.lerp(sand, 1 - smooth(1, 8 + patch, h))
+        color.multiplyScalar((.93 + .11 * patch - .16 * hollow) * (h < 0 ? .26 + .74 * smooth(-5, 0, h) : 1))
+        buffers.positions.push(x, h, y)
+        buffers.normals.push(normal.x * 32767, normal.y * 32767, normal.z * 32767)
+        buffers.colors.push(Math.min(1, color.r) * 65535, Math.min(1, color.g) * 65535, Math.min(1, color.b) * 65535)
     }
+    // 座標はそのまま、法線と色は正規化した16ビット。模様は座標から引くのでUVを持たない。
+    const attributesOf = (buffers: Buffers) => ({
+        position: new THREE.Float32BufferAttribute(buffers.positions, 3),
+        normal: new THREE.Int16BufferAttribute(buffers.normals, 3, true),
+        color: new THREE.Uint16BufferAttribute(buffers.colors, 3, true),
+    })
     const mesh = (buffers: Buffers, name: string) => {
         const geometry = new THREE.BufferGeometry()
-        geometry.setAttribute('position', new THREE.Float32BufferAttribute(buffers.positions, 3))
-        geometry.setAttribute('normal', new THREE.Float32BufferAttribute(buffers.normals, 3))
-        geometry.setAttribute('color', new THREE.Float32BufferAttribute(buffers.colors, 3))
-        geometry.setAttribute('uv', new THREE.Float32BufferAttribute(buffers.uvs, 2))
+        for (const [name, attr] of Object.entries(attributesOf(buffers))) geometry.setAttribute(name, attr)
         geometry.setIndex(buffers.indices)
         const object = new THREE.Mesh(geometry, material)
         object.name = name; object.receiveShadow = true
@@ -55,42 +90,15 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
     bounds.push(size - 1)
     const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, k) => from + k)
     const kept = (stops: number[]) => stops.filter(i => i % 2 === 1 || i === 0 || i === size - 1)
-    /** 縁から垂らす面の下の頂点（元の頂点を下げた写し。法線と色は元のままで、地面の続きに見える）。 */
-    const lowered = new Map<number, number>()
-    const lower = (v: number) => {
-        let copy = lowered.get(v)
-        if (copy === undefined) {
-            copy = central.positions.length / 3
-            central.positions.push(central.positions[v * 3]!, central.positions[v * 3 + 1]! - TERRAIN_SKIRT, central.positions[v * 3 + 2]!)
-            central.normals.push(central.normals[v * 3]!, central.normals[v * 3 + 1]!, central.normals[v * 3 + 2]!)
-            central.colors.push(central.colors[v * 3]!, central.colors[v * 3 + 1]!, central.colors[v * 3 + 2]!)
-            central.uvs.push(central.uvs[v * 2]!, central.uvs[v * 2 + 1]!)
-            lowered.set(v, copy)
-        }
-        return copy
-    }
-    /** xs・ys 番目の頂点を結ぶ網。ほかの区画と接する縁には、下へ垂らす面を付ける（どちらから見ても描かれるよう両面）。 */
-    const weave = (xs: number[], ys: number[]) => {
-        const indices: number[] = []
-        for (let b = 0; b < ys.length - 1; b++) for (let a = 0; a < xs.length - 1; a++) {
-            const p = ys[b]! * size + xs[a]!, q = ys[b]! * size + xs[a + 1]!, r = ys[b + 1]! * size + xs[a]!, t = ys[b + 1]! * size + xs[a + 1]!
-            indices.push(p, r, q, t, q, r)
-        }
-        const skirt = (u: number, v: number) => { const du = lower(u), dv = lower(v); indices.push(u, du, v, v, du, dv, u, v, du, v, dv, du) }
-        const x0 = xs[0]!, x1 = xs[xs.length - 1]!, y0 = ys[0]!, y1 = ys[ys.length - 1]!
-        for (const y of [y0, y1]) if (y > 0 && y < size - 1) for (let a = 0; a < xs.length - 1; a++) skirt(y * size + xs[a]!, y * size + xs[a + 1]!)
-        for (const x of [x0, x1]) if (x > 0 && x < size - 1) for (let b = 0; b < ys.length - 1; b++) skirt(ys[b]! * size + x, ys[b + 1]! * size + x)
-        return indices
-    }
     const plans: { fine: number[]; coarse: number[]; box: THREE.Box3 }[] = []
     for (let cj = 0; cj < bounds.length - 1; cj++) for (let ci = 0; ci < bounds.length - 1; ci++) {
         const xs = range(bounds[ci]!, bounds[ci + 1]!), ys = range(bounds[cj]!, bounds[cj + 1]!)
         let low = Infinity, high = -Infinity
         for (const j of ys) for (const i of xs) { const h = central.positions[(j * size + i) * 3 + 1]!; low = Math.min(low, h); high = Math.max(high, h) }
         const box = new THREE.Box3(
-            new THREE.Vector3(MAP_MIN + xs[0]! * MESH_STEP, low - TERRAIN_SKIRT, MAP_MIN + ys[0]! * MESH_STEP),
+            new THREE.Vector3(MAP_MIN + xs[0]! * MESH_STEP, low, MAP_MIN + ys[0]! * MESH_STEP),
             new THREE.Vector3(MAP_MIN + xs[xs.length - 1]! * MESH_STEP, high, MAP_MIN + ys[ys.length - 1]! * MESH_STEP))
-        plans.push({ fine: weave(xs, ys), coarse: weave(kept(xs), kept(ys)), box })
+        plans.push({ fine: terrainIndices(xs, ys, size), coarse: terrainIndices(kept(xs), kept(ys), size), box })
     }
     // Cap radial spacing so distant slopes do not turn into long, angular triangles.
     const surround = make(), half = (MAP_MAX - MAP_MIN) / 2, sideSteps = size - 1, ringSize = sideSteps * 4
@@ -113,10 +121,7 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
             surround.indices.push(a, b, a + ringSize, b, b + ringSize, a + ringSize)
         }
     })
-    const attributes = {
-        position: new THREE.Float32BufferAttribute(central.positions, 3), normal: new THREE.Float32BufferAttribute(central.normals, 3),
-        color: new THREE.Float32BufferAttribute(central.colors, 3), uv: new THREE.Float32BufferAttribute(central.uvs, 2),
-    }
+    const attributes = attributesOf(central)
     const terrain = new THREE.Group()
     terrain.name = 'battlefield-terrain'
     const geometries: THREE.BufferGeometry[] = []
@@ -139,14 +144,9 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
         far.raycast = () => {}
         return { near, far, box, coarse: false }
     })
-    const lastCamera = new THREE.Vector3(Infinity, 0, 0)
-    /** カメラの位置に合わせて、区画ごとに網の細かさを切り替える。 */
-    const update = (camera: THREE.Vector3) => {
-        if (lastCamera.distanceToSquared(camera) < 64) return
-        lastCamera.copy(camera)
+    const update = (camera: THREE.Vector3, scale: number) => {
         for (const chunk of chunks) {
-            // 境目でちらつかないよう、今の細かさから離れる向きにだけ余裕を持たせる。
-            const coarse = chunk.box.distanceToPoint(camera) > TERRAIN_COARSE_DISTANCE + (chunk.coarse ? -TERRAIN_COARSE_MARGIN : TERRAIN_COARSE_MARGIN)
+            const coarse = detailLevel(LOD.terrain, chunk.box.distanceToPoint(camera), Number(chunk.coarse), scale) === 1
             if (coarse === chunk.coarse) continue
             chunk.coarse = coarse
             chunk.near.visible = !coarse

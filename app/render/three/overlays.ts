@@ -80,13 +80,13 @@ export function createPathOverlay(camera: THREE.Camera, canvas: HTMLElement, hei
         if (!arrow) return
         const headGeometry = new THREE.BufferGeometry()
         headGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3))
-        const [shown, hidden] = [mat.shown, mat.hidden].map(pass => {
+        const head = (pass: Materials) => {
             const mesh = new THREE.Mesh(headGeometry, pass.head)
             mesh.renderOrder = 5; mesh.frustumCulled = false
             group.add(mesh)
             return mesh
-        }) as [THREE.Mesh, THREE.Mesh]
-        heads.push({ vertices, geometry, cut: vertices.length - 2, shown, hidden })
+        }
+        heads.push({ vertices, geometry, cut: vertices.length - 2, shown: head(mat.shown), hidden: head(mat.hidden) })
     }, updateCamera() {
         const width = canvas.clientWidth, height = canvas.clientHeight
         if (!width || !height) return

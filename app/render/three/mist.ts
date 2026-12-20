@@ -49,7 +49,8 @@ function createMistTexture() {
             const su = u * u * (3 - 2 * u), sv = v * v * (3 - 2 * v)
             const top = at(i, j) + (at(i + 1, j) - at(i, j)) * su
             const bottom = at(i, j + 1) + (at(i + 1, j + 1) - at(i, j + 1)) * su
-            field[y * n + x] += (top + (bottom - top) * sv) * weight
+            const index = y * n + x
+            field[index] = field[index]! + (top + (bottom - top) * sv) * weight
         }
     }
     let min = Infinity, max = -Infinity

@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { createResources, type Resources } from './resources'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { Army, Construction, ConstructionPlan, FortCell, Point } from '../../types/game'
 import { TILE_PX } from '../../game/constants'
@@ -17,7 +18,7 @@ interface Visual {
     pieces: THREE.Group[]
     /** 建設予定地の印（完成すると消える）。 */
     plot: THREE.Group
-    geometries: THREE.BufferGeometry[]
+    resources: Resources
     /** 橋の床のマス（兵が床の高さに立つ）。 */
     deck: Set<string>
 }
@@ -39,16 +40,16 @@ type ModelSite = ConstructionPlan & Partial<Pick<Construction, 'id' | 'approach'
  * 建設中は敷地を所属色で示す。建設場所を選んでいる間は、完成した姿を半透明で下見させ、置ける・置けないを色で示す。
  */
 export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
-    const { part, bake, box, cone, sphere, material, cloth, track } = kit
+    const { part, bake, box, cone, sphere, material, cloth, lowCylinder } = kit
     const group = new THREE.Group()
     group.name = 'constructions'
     const visuals = new Map<number, Visual>()
-    const lowCylinder = track(new THREE.CylinderGeometry(1, 1, 1, 8))
-    const plotGeometry = track(new THREE.BoxGeometry(TILE_PX - 1.5, 1, TILE_PX - 1.5))
+    const resources = createResources()
+    const plotGeometry = resources.own(new THREE.BoxGeometry(TILE_PX - 1.5, 1, TILE_PX - 1.5))
     const plotMaterial = (color: number, opacity: number) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })
     // 建設予定地の印は自軍の建設物にだけ付ける（敵の予定地は見せない）。
     const ownPlotMaterial = plotMaterial(FACTION.player, .3)
-    const flagGeometry = kit.curveCloth(6, 4)
+    const flagGeometry = resources.own(kit.curveCloth(6, 4))
     const flat = (p: Point) => Math.max(.4, groundAt(p.x, p.y))
 
     /** 建設予定地の面。マスを細かく分けて各点の高さを地形から拾い、斜面に沿わせる（地形にめり込まない）。 */
@@ -91,7 +92,7 @@ export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
      * 建設物の部材を組み立てて target に加える（建てる順に並べて返す）。ground は部材を置く地面の高さ。
      * finish は部材ごとに、焼き込んだあとに呼ぶ。
      */
-    const assemble = (site: ModelSite, target: THREE.Group, geometries: THREE.BufferGeometry[], ground: Height, finish?: (piece: THREE.Group) => void) => {
+    const assemble = (site: ModelSite, target: THREE.Group, owner: Resources, ground: Height, finish?: (piece: THREE.Group) => void) => {
         const pieces: THREE.Group[] = []
         const human = site.owner === 'player'
         const timber = human ? kit.surfaces.wood : material(0x4c3d31)
@@ -104,9 +105,8 @@ export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
         const piece = (fill: (g: THREE.Group) => void) => {
             const g = new THREE.Group()
             fill(g)
-            bake(g)
+            bake(g, owner)
             finish?.(g)
-            for (const child of g.children) geometries.push((child as THREE.Mesh).geometry)
             pieces.push(g)
             target.add(g)
         }
@@ -222,12 +222,12 @@ export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
     }
 
     const build = (site: Construction): Visual => {
-        const visual: Visual = { site, owner: site.owner, group: new THREE.Group(), pieces: [], plot: new THREE.Group(), geometries: [], deck: new Set(site.deck.map(c => cellKey(c.gx, c.gy))) }
-        visual.pieces = assemble(site, visual.group, visual.geometries, groundAt)
+        const visual: Visual = { site, owner: site.owner, group: new THREE.Group(), pieces: [], plot: new THREE.Group(), resources: createResources(), deck: new Set(site.deck.map(c => cellKey(c.gx, c.gy))) }
+        visual.pieces = assemble(site, visual.group, visual.resources, groundAt)
         // 建設予定地の印（自軍の建設物だけ）
         if (site.owner === 'player') {
             const plot = plotSurface(site.area)
-            visual.geometries.push(plot)
+            visual.resources.own(plot)
             const mesh = new THREE.Mesh(plot, ownPlotMaterial)
             mesh.renderOrder = 2
             mesh.raycast = () => {}
@@ -240,13 +240,13 @@ export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
 
     const remove = (visual: Visual) => {
         visual.group.removeFromParent()
-        visual.geometries.forEach(g => g.dispose())
+        visual.resources.dispose()
     }
 
     // ---- 建設場所の下見 ----
     const previewGroup = new THREE.Group()
     group.add(previewGroup)
-    let previewGeometries: THREE.BufferGeometry[] = []
+    const previewResources = createResources()
     let previewKey = ''
     const previewPlate = new THREE.Mesh(plotGeometry, plotMaterial(PREVIEW_TINT.bad.getHex(), .5))
     previewPlate.raycast = () => {}
@@ -274,26 +274,30 @@ export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
     }
     const clearPreview = () => {
         previewGroup.clear()
-        previewGeometries.forEach(kit.release)
-        previewGeometries = []
+        previewResources.dispose()
     }
 
     return {
         group,
         update(sites: Construction[]) {
+            let changed = false
             const alive = new Set<number>()
             for (const site of sites) {
                 alive.add(site.id)
                 let visual = visuals.get(site.id)
                 // 新しい戦闘では同じIDの建設物が別物になる。
                 if (visual && (visual.site !== site || visual.owner !== site.owner)) { remove(visual); visual = undefined }
-                if (!visual) { visual = build(site); visuals.set(site.id, visual) }
+                if (!visual) { visual = build(site); visuals.set(site.id, visual); changed = true }
                 // 工事が始まったら最初の部材を立てる（敵に見つかるのは工事が始まってからなので、見つかった建設物には必ず何か立っている）。
                 const shown = site.complete ? visual.pieces.length : Math.ceil(site.progress * visual.pieces.length)
-                visual.pieces.forEach((p, i) => { p.visible = i < shown })
+                visual.pieces.forEach((p, i) => {
+                    if (p.visible !== (i < shown)) changed = true
+                    p.visible = i < shown
+                })
                 visual.plot.visible = !site.complete
             }
-            for (const [id, visual] of visuals) if (!alive.has(id)) { remove(visual); visuals.delete(id) }
+            for (const [id, visual] of visuals) if (!alive.has(id)) { remove(visual); visuals.delete(id); changed = true }
+            return changed
         },
         /** 完成した橋の上なら床の高さ（兵や旗を床に乗せる）。 */
         surfaceAt(x: number, y: number): number | undefined {
@@ -319,7 +323,7 @@ export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
                 previewGroup.add(previewPlate)
                 return
             }
-            assemble(plan, previewGroup, previewGeometries, previewGround, piece => {
+            assemble(plan, previewGroup, previewResources, previewGround, piece => {
                 for (const child of [...piece.children]) {
                     const mesh = child as THREE.Mesh
                     // 隠れ判定用の形は持たせない（下見は旗を隠さない）。
@@ -337,6 +341,7 @@ export function createConstructionRenderer(kit: ModelKit, groundAt: Height) {
             previewMaterials.forEach(pair => { pair.ok.dispose(); pair.bad.dispose() })
             ;(previewPlate.material as THREE.Material).dispose()
             ownPlotMaterial.dispose()
+            resources.dispose()
             group.removeFromParent()
         },
     }

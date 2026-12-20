@@ -37,7 +37,7 @@ for (const count of [5000, 10000]) {
     const soldiers = Array.from({ length: count }, (_, id) => ({
         id, owner: id % 2 ? 'cpu' : 'player', type: types[Math.floor(id / 2) % types.length], x: id % 100 * 8,
         y: Math.floor(id / 100) * 8, heading: id * .1, state: 'advance', deathTime: 0,
-        elapsedTime: id * .017, moving: true, swing: 0, aim: 0, squadId: Math.floor(id / 25),
+        elapsedTime: id * .017, moving: true, vx: 2, vy: 0, gait: 0, swing: 0, aim: 0, squadId: Math.floor(id / 25),
     }))
     const leaders = new Set(soldiers.filter(s => s.id % 25 === 0).map(s => s.id))
     for (const scenario of ['overview-moving', 'close-moving', 'overview-paused']) {
@@ -48,7 +48,10 @@ for (const count of [5000, 10000]) {
             const renderer = module.createArmyRenderer(new THREE.Scene()), samples = []
             for (let frame = 0; frame < 240; frame++) {
                 const time = paused ? 10 : frame / 60
-                for (const s of soldiers) s.x = s.id % 100 * 8 + (paused ? 0 : time * 2)
+                for (const s of soldiers) {
+                    s.gait = paused ? 0 : time * 2
+                    s.x = s.id % 100 * 8 + s.gait
+                }
                 const start = performance.now()
                 renderer.update(soldiers, [], [], () => 0, time, time, empty, leaders, empty, view)
                 if (frame >= 120) samples.push(performance.now() - start)

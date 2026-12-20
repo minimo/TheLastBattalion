@@ -1,5 +1,6 @@
 import * as THREE from 'three'
-import { applySurfaceSnow } from './snowCover'
+import { gateArch, hangStandard } from './buildingShapes'
+import { createResources } from './resources'
 import type { Fort } from '../../types/game'
 import {
     CASTLE_PLAN_DEPTH, CASTLE_PLAN_STOREY, CASTLE_GATE_HALF, CASTLE_RADII, CASTLE_SCALE, CASTLE_SUMMIT, CASTLE_TOWER_ANGLES,
@@ -28,27 +29,26 @@ const STONE_TILE = 18
  * 窓の奥に残り火が灯る。頂には細く高い塔が寄り集まり、まわりを霧が漂う。
  */
 export function createCastle(fort: Fort, kit: ModelKit) {
-    const { part, bake, cone, surfaces, material, cloth, curveCloth } = kit
+    const { part, bakeBuilding, surfaces, material, cloth, curveCloth } = kit
     const human = fort.owner === 'player'
     const faction = FACTION[fort.owner]
     const group = new THREE.Group()
     group.name = `${fort.owner}-castle`
-    const owned: { dispose(): void }[] = []
-    const own = <T extends { dispose(): void }>(item: T) => { owned.push(item); return item }
+    const resources = createResources()
+    const { own } = resources
     let seed = human ? 17 : 43
     const random = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
     const pick = <T>(items: T[]) => items[Math.floor(random() * items.length)]!
 
     // ---- 材質（花崗岩の濃淡、スレート、木組み、窓） ----
-    // 写した素材には雪の書き換えが引き継がれないので、付け直す。
-    const stoneOf = (color: number) => { const m = own(surfaces.stone.clone()); m.color.set(color); applySurfaceSnow(m); return m }
+    const { stoneOf } = surfaces
     const granite = stoneOf(human ? 0xa59f92 : 0x4a4341)
     const graniteDark = stoneOf(human ? 0x857f74 : 0x332d2c)
     const graniteWarm = stoneOf(human ? 0xb0a796 : 0x554a46)
     const houseStones = (human ? [0xa29a8b, 0x958d80, 0xb2aa9b, 0x8a8478] : [0x4d4542, 0x433c3a, 0x564b47]).map(stoneOf)
-    const slates = [0x3f444c, 0x4a4f58, 0x52575e].map(material)
+    const slates = [0x455267, 0x536178, 0x616f80].map(stoneOf)
     const plaster = material(0xcfc4ad)
-    const beam = material(0x4a3a2d)
+    const beam = surfaces.woodOf(0x654830)
     const iron = kit.metal(0x46494c)
     const glass = own(new THREE.MeshStandardMaterial({ color: 0x23262a, roughness: .35, metalness: .2, emissive: 0xffb560, emissiveIntensity: 0 }))
     // 魔王軍の廃城の窓の奥で、昼も夜も燃える残り火。
@@ -68,7 +68,7 @@ export function createCastle(fort: Fort, kit: ModelKit) {
         }
         return geometry
     }
-    const stoneCylinder = (bottom: number, h: number, top = bottom, sides = 20) => {
+    const stoneCylinder = (bottom: number, h: number, top = bottom, sides = 16) => {
         const geometry = temp(new THREE.CylinderGeometry(top, bottom, h, sides, 1))
         const uv = geometry.getAttribute('uv')
         for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * Math.PI * 2 * bottom / STONE_TILE, uv.getY(i) * h / STONE_TILE)
@@ -88,6 +88,14 @@ export function createCastle(fort: Fort, kit: ModelKit) {
     gable.moveTo(-.5, 0); gable.lineTo(.5, 0); gable.lineTo(0, 1); gable.closePath()
     const prism = temp(new THREE.ExtrudeGeometry(gable, { depth: 1, bevelEnabled: false }))
     prism.translate(0, 0, -.5)
+    // 屋根の傾斜を横切る段が棟と平行になるように並べる。
+    const roofUV = prism.getAttribute('uv'), roofP = prism.getAttribute('position')
+    for (let i = 0; i < roofP.count; i++) {
+        roofUV.setXY(i, (roofP.getZ(i) + roofP.getX(i) * .4) * 1.5, roofP.getY(i))
+    }
+    const cone = temp(new THREE.ConeGeometry(1, 1, 20))
+    const coneUV = cone.getAttribute('uv')
+    for (let i = 0; i < coneUV.count; i++) coneUV.setXY(i, coneUV.getX(i) * 5, coneUV.getY(i) * 2)
     const octaCone = temp(new THREE.ConeGeometry(1, 1, 8))
     const box = kit.box
     const statics = new THREE.Group()
@@ -117,12 +125,46 @@ export function createCastle(fort: Fort, kit: ModelKit) {
             part(g, stoneBox(2.2, h, 1.6), mat, t, y + h / 2, z, 1, 1, 1)
         }
     }
-    const banners: THREE.Object3D[] = []
+    const banners: THREE.Mesh[] = []
     let mistUpdate: ((time: number) => void) | null = null
     const banner = (x: number, y: number, z: number, height: number, size: number) => {
-        part(statics, kit.cylinder, iron, x, y + height / 2, z, .28, height, .28)
-        const flag = part(group, curveCloth(size, size * .62), cloth(faction), x + size / 2, y + height - size * .4, z, 1, 1, 1)
+        part(statics, kit.lowCylinder, iron, x, y + height / 2, z, .28, height, .28)
+        const flag = part(group, own(curveCloth(size, size * .62)), cloth(faction), x + size / 2, y + height - size * .4, z, 1, 1, 1)
         banners.push(flag)
+    }
+
+    /** 門楼の石積みと迫石、上げたままの落とし格子。城と廃城の通路は同じ寸法。 */
+    const gatehouse = (g: THREE.Group, width: number) => {
+        part(g, temp(gateArch(width, STONE_TILE)), granite, 0, 0, 0, 1, 1, 1)
+        const radius = width / 2 - 5
+        const height = (z: number) => 27 - 10 * (z / radius) ** 2
+        for (let i = -8; i < 8; i++) {
+            const a = radius * i / 8, b = radius * (i + 1) / 8
+            const slope = Math.atan2(height(b) - height(a), b - a)
+            const length = Math.hypot(height(b) - height(a), b - a)
+            const block = part(g, stoneBox(1.7, 2.8, length - .06), i % 2 ? graniteWarm : graniteDark,
+                9.43, (height(a) + height(b)) / 2 + 1.32, (a + b) / 2, 1, 1, 1)
+            block.rotation.x = -slope
+        }
+        part(g, stoneBox(2.4, 4.2, 3.4), graniteWarm, 9.95, 28.55, 0, 1, 1, 1)
+        for (let z = -27; z <= 27; z += 3) {
+            const h = height(z) - 17.5
+            part(g, box, iron, 5, 17.5 + h / 2, z, .58, h + .45, .58)
+            part(g, octaCone, iron, 5, 17, z, .54, 1.25, .54).rotation.x = Math.PI
+        }
+        for (const y of [18, 20.5, 23]) part(g, box, iron, 5, y, 0, .8, .62, width - 15)
+        for (const side of [-1, 1]) {
+            part(g, stoneBox(3, 18.6, 3.4), graniteDark, 8.3, 8.8, side * (radius + 1.8), 1, 1, 1)
+            part(g, stoneBox(4, 2, 4.8), graniteWarm, 8.6, 17.2, side * (radius + 1.8), 1, 1, 1)
+            hangStandard(kit, g, cloth(faction), 9.65, 33.5, side * 24, 5.6)
+        }
+        for (let t = -width / 2 + 2; t < width / 2; t += 2.8) part(g, stoneBox(1.4, 1.8, .9), graniteDark, 9.6, 39.5, t, 1, 1, 1)
+        part(g, stoneBox(2, 3, width), granite, 9.8, 42, 0, 1, 1, 1)
+        for (const t of [-18, -6, 6, 18]) {
+            const window = human ? glass : random() < .5 ? ember : voidMaterial
+            part(g, box, window, 9.15, 33, t, .3, 4, 1.8)
+            for (const y of [30.8, 35.2]) part(g, stoneBox(1, .55, 3.1), graniteDark, 9.35, y, t, 1, 1, 1)
+        }
     }
 
     // ---- 城壁（一周。正門だけ空ける） ----
@@ -197,7 +239,7 @@ export function createCastle(fort: Fort, kit: ModelKit) {
             if (roof) {
                 part(statics, stoneCylinder(radius * .95, 4), granite, x, height + 6, z, 1, 1, 1)
                 part(statics, cone, pick(slates), x, height + 8 + radius * 1.1, z, radius * 1.2, radius * 2.2, radius * 1.2)
-                part(statics, kit.cylinder, iron, x, height + 9 + radius * 2.3, z, .2, 3, .2)
+                part(statics, kit.lowCylinder, iron, x, height + 9 + radius * 2.3, z, .2, 3, .2)
                 return height + 9 + radius * 2.3
             }
             const merlons = Math.round(radius * 1.5)
@@ -223,14 +265,7 @@ export function createCastle(fort: Fort, kit: ModelKit) {
         for (const side of [-1, 1]) tower(gateX + 2, side * (gateHalf + 9), 10.5, 36, true)
         place(gateX - 2, 0, 0, 0, g => {
             const width = gateHalf * 2 + 8
-            // 通路の上の門楼。正面にアーチの暗がり、上に石落としと胸壁、背後に急勾配のスレート屋根。
-            part(g, stoneBox(18, 26, width), granite, 0, 30, 0, 1, 1, 1)
-            part(g, box, voidMaterial, 9.1, 21, 0, .3, 7, width - 18)
-            for (let t = -width / 2 + 9; t <= width / 2 - 9; t += 3.2) part(g, box, iron, 9.3, 18.5, t, .5, 4.5, .5)
-            part(g, box, iron, 9.3, 16.4, 0, .5, .5, width - 18)
-            for (let t = -width / 2 + 2; t < width / 2; t += 2.8) part(g, stoneBox(1.4, 1.8, .9), graniteDark, 9.6, 39.5, t, 1, 1, 1)
-            part(g, stoneBox(2, 3, width), granite, 9.8, 42, 0, 1, 1, 1)
-            for (const t of [-18, -6, 6, 18]) part(g, box, glass, 9.15, 33, t, .3, 4, 1.8)
+            gatehouse(g, width)
             part(g, prism, slates[0]!, -2, 43, 0, 16, 14, width - 4)
             for (const z of [-14, 14]) {
                 part(g, stoneBox(4, 6, 3.4), granite, 3.5, 47, z, 1, 1, 1)
@@ -462,13 +497,7 @@ export function createCastle(fort: Fort, kit: ModelKit) {
         for (const side of [-1, 1]) ruinTower(gateX + 2, side * (gateHalf + 9), 19, Math.min(0, surfaceAt(gateX + 2, side * (gateHalf + 9)) - 6), 50, false)
         place(gateX - 2, 0, 0, 0, g => {
             const width = gateHalf * 2 + 8
-            part(g, stoneBox(18, 26, width), granite, 0, 30, 0, 1, 1, 1)
-            part(g, box, voidMaterial, 9.1, 21, 0, .3, 7, width - 18)
-            for (let t = -width / 2 + 9; t <= width / 2 - 9; t += 3.2) part(g, box, iron, 9.3, 18.5, t, .5, 4.5, .5)
-            part(g, box, iron, 9.3, 16.4, 0, .5, .5, width - 18)
-            for (let t = -width / 2 + 2; t < width / 2; t += 2.8) part(g, stoneBox(1.4, 1.8, .9), graniteDark, 9.6, 39.5, t, 1, 1, 1)
-            part(g, stoneBox(2, 3, width), granite, 9.8, 42, 0, 1, 1, 1)
-            for (const t of [-18, -6, 6, 18]) part(g, box, random() < .5 ? ember : voidMaterial, 9.15, 33, t, .3, 4, 1.8)
+            gatehouse(g, width)
             // 屋根の落ちた門楼の中の暗がりと、崩れた胸壁
             part(g, box, voidMaterial, -1, 43.1, 0, 14, .2, width - 4)
             const rim = new THREE.Group()
@@ -580,7 +609,10 @@ export function createCastle(fort: Fort, kit: ModelKit) {
     }
     const crown = human ? buildStronghold() : buildRuin()
 
-    bake(statics)
+    group.scale.setScalar(CASTLE_SCALE)
+    group.position.set(fort.x, fort.groundHeight, fort.y)
+    group.rotation.y = fort.front === 1 ? 0 : Math.PI
+    const updateDetail = bakeBuilding(statics, resources, group)
     temporary.forEach(g => g.dispose())
     group.add(statics)
 
@@ -620,12 +652,8 @@ export function createCastle(fort: Fort, kit: ModelKit) {
         mistUpdate = placeMist
     }
 
-    // 城は設計の寸法で組み、城の縮尺で建物ごと大きくする。
-    group.scale.setScalar(CASTLE_SCALE)
-    group.position.set(fort.x, fort.groundHeight, fort.y)
-    group.rotation.y = fort.front === 1 ? 0 : Math.PI
     return {
-        group,
+        group, updateDetail,
         /** 本陣の耐久の表示を、本陣の最も高い所の上に出す（本陣の地面からの高さ）。 */
         labelHeight: (crown + 8 - S) * CASTLE_SCALE,
         update(time: number) {
@@ -640,7 +668,7 @@ export function createCastle(fort: Fort, kit: ModelKit) {
         },
         destroy() {
             group.removeFromParent()
-            owned.forEach(item => item.dispose())
+            resources.dispose()
         },
     }
 }

@@ -5,7 +5,7 @@ import { LOGICAL_SIZE, TILE_PX } from './constants'
 import { generateMap } from './mapGenerator'
 import { PLAYABLE_GRID_MIN } from './playableArea'
 import { createMulberry32, hashString } from './random'
-import { clearVisionWalls, isVisibleAt, refreshVision, setVisionWalls, VISION_SIZE, visionRangeAt } from './vision'
+import { clearVisionWalls, clearVisionWood, isVisibleAt, refreshVision, setVisionWalls, updateVision, VISION_SIZE, visionRangeAt } from './vision'
 
 const makeBattle = (seed = 'vision') => {
     const { mapGrid } = generateMap(createMulberry32(hashString(seed)), 'meadow')
@@ -37,6 +37,63 @@ const seen = (battle: TestBattle, dx: number) => isVisibleAt(battle.vision, 'pla
 const WOOD_DENSE = 2
 
 describe('視界', () => {
+    it('重複する視界を独立して再利用し、移動・天候・昼夜が変わると更新する', () => {
+        const battle = makeBattle()
+        flatten(battle)
+        const { vision } = battle
+        const [a, b] = battle.squads.filter(s => s.owner === 'player')
+        b!.count = 1
+        b!.type = a!.type
+        b!.leaderId = -1
+        b!.center = { ...a!.center }
+        refreshVision(battle)
+        const previous = vision.sight[1]
+        a!.center.x -= 1200
+        updateVision(battle, 1)
+        expect(vision.sight[1]).toBe(previous)
+        expect(seen(battle, 320)).toBe(true)
+        expect(vision.masks.player.includes(2)).toBe(false)
+        const mask = vision.masks.player.slice()
+        refreshVision(battle)
+        expect(vision.sight[1]!.cells).toBe(previous!.cells)
+        expect(vision.masks.player.every((v, i) => v === mask[i])).toBe(true)
+        battle.weather.from = battle.weather.to = 'fog'
+        updateVision(battle, 1)
+        expect(seen(battle, 320)).toBe(false)
+        battle.weather.from = battle.weather.to = 'clear'
+        battle.dayTime = 0
+        updateVision(battle, 1)
+        expect(seen(battle, 200)).toBe(false)
+        b!.count = 0
+        updateVision(battle, 1)
+        expect(vision.sight).toHaveLength(1)
+        expect(seen(battle, 0)).toBe(false)
+    })
+
+    it('定期更新中も伐採・柵の完成・占領・撤去を反映する', () => {
+        const battle = makeBattle()
+        flatten(battle)
+        const { vision } = battle
+        const cells = [10, 11, 12, 13].map(dx => ({ gx: Math.round(CENTER / TILE_PX) + dx, gy: Math.round(CENTER / TILE_PX) }))
+        for (let dx = 160; dx <= 208; dx += TILE_PX) vision.kinds[cellEast(dx)] = WOOD_DENSE
+        refreshVision(battle)
+        const check = (visible: boolean) => {
+            updateVision(battle, 1)
+            expect(seen(battle, 320)).toBe(visible)
+        }
+        check(false)
+        clearVisionWood(vision, cells)
+        check(true)
+        setVisionWalls(vision, cells, 'cpu')
+        check(false)
+        setVisionWalls(vision, cells, 'player')
+        check(true)
+        setVisionWalls(vision, cells, 'cpu')
+        check(false)
+        clearVisionWalls(vision, cells)
+        check(true)
+    })
+
     it('昼は遠くまで、夜は近くまで見え、朝夕はその間を変わる', () => {
         const range = UNIT_VISION.player.infantry
         expect(visionRangeAt(range, 720)).toBe(600)

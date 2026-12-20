@@ -35,6 +35,10 @@ function fortCellKind(fort: Fort, gx: number, gy: number): number | undefined {
 }
 
 interface VisionSource { army: Army; x: number; y: number; range: number; eye: number }
+interface SightCache {
+    origin: number; army: Army; eye: number; rays: number; steps: number
+    cells: Uint32Array; count: number
+}
 
 /** 戦場の遮蔽と、軍ごとの「今見えているマス」の地図。 */
 export function createVisionMap(grid: number[][], forts: Fort[]) {
@@ -65,11 +69,18 @@ export function createVisionMap(grid: number[][], forts: Fort[]) {
         found: { player: false, cpu: false } as Record<Army, boolean>,
         timer: 0,
         sources: [] as VisionSource[],
+        // 各視点の前回分だけ保持する。移動した先の履歴は残さない。
+        sight: [] as SightCache[],
         cursor: 0,
         pending: false,
     }
 }
 export type VisionMap = ReturnType<typeof createVisionMap>
+
+/** 配置中の再計算や建設のたびに配列を確保し直さず、計算結果だけを破棄する。 */
+function invalidateSight(vision: VisionMap) {
+    for (const cached of vision.sight) if (cached) cached.origin = -1
+}
 
 const cellOf = (x: number, y: number) => {
     const i = Math.round(x / TILE_PX) - G0, j = Math.round(y / TILE_PX) - G0
@@ -78,6 +89,7 @@ const cellOf = (x: number, y: number) => {
 
 /** 完成した建設物の柵を遮蔽に加える（占領されたら持ち主を替える）。 */
 export function setVisionWalls(vision: VisionMap, cells: FortCell[], owner: Army) {
+    invalidateSight(vision)
     for (const { gx, gy } of cells) {
         const c = cellOf(gx * TILE_PX, gy * TILE_PX)
         if (c < 0) continue
@@ -88,6 +100,7 @@ export function setVisionWalls(vision: VisionMap, cells: FortCell[], owner: Army
 
 /** 切り払ったマスの木を遮蔽から除く。 */
 export function clearVisionWood(vision: VisionMap, cells: FortCell[]) {
+    invalidateSight(vision)
     const isWoodKind = (kind: number) => kind === WOOD_SPARSE || kind === WOOD_DENSE
     for (const { gx, gy } of cells) {
         const c = cellOf(gx * TILE_PX, gy * TILE_PX)
@@ -98,6 +111,7 @@ export function clearVisionWood(vision: VisionMap, cells: FortCell[]) {
 }
 
 export function clearVisionWalls(vision: VisionMap, cells: FortCell[]) {
+    invalidateSight(vision)
     for (const { gx, gy } of cells) {
         const c = cellOf(gx * TILE_PX, gy * TILE_PX)
         if (c < 0) continue
@@ -139,15 +153,28 @@ function collectSources(battle: Battle): VisionSource[] {
 }
 
 /** 視点から放射状に視線を伸ばし、見えるマスを印す。自軍の砦と柵は視線を遮らない。 */
-function castSource(vision: VisionMap, source: VisionSource, mask: Uint8Array) {
+function castSource(vision: VisionMap, source: VisionSource, index: number) {
     const { ground, kinds, owners } = vision
+    const mask = vision.drafts[source.army]
     const i0 = Math.round(source.x / TILE_PX) - G0, j0 = Math.round(source.y / TILE_PX) - G0
     if (i0 < 0 || j0 < 0 || i0 >= N || j0 >= N) return
-    const me = ownerCode(source.army)
-    const z = ground[j0 * N + i0]! + source.eye
-    mask[j0 * N + i0] = 1
+    const origin = j0 * N + i0
+    mask[origin] = 1
     const steps = Math.floor(source.range / TILE_PX)
     const rays = Math.ceil(2 * Math.PI * source.range / TILE_PX * 1.5)
+    // 視点が入れ替わっても、同じ軍・マス・目線・視線の本数と長さなら結果は同じ。
+    // 兵の足元の近接視界と発見後の猶予はここに含めず、毎回計算する。
+    const previous = vision.sight[index]
+    if (previous && previous.origin === origin && previous.army === source.army && previous.eye === source.eye
+        && previous.rays === rays && previous.steps === steps) {
+        for (let i = 0; i < previous.count; i++) mask[previous.cells[i]!] = 1
+        return
+    }
+    const capacity = Math.min(N * N, (2 * steps + 1) ** 2)
+    const cells = previous && previous.cells.length >= capacity ? previous.cells : new Uint32Array(capacity)
+    let count = 0
+    const me = ownerCode(source.army)
+    const z = ground[origin]! + source.eye
     const { target, treeHeight, fenceHeight, wallHeight, woodDepth } = VISION
     for (let r = 0; r < rays; r++) {
         const angle = r / rays * Math.PI * 2, dx = Math.cos(angle), dy = Math.sin(angle)
@@ -161,7 +188,11 @@ function castSource(vision: VisionMap, source: VisionSource, mask: Uint8Array) {
             const blocking = kind >= FENCE && owners[c] !== me
             const height = blocking ? (kind === FENCE ? fenceHeight : wallHeight) : target
             const slope = (g + height - z) / d
-            if (slope >= best && (slope >= canopy || cover <= woodDepth) && (slope >= fence || k <= peekUntil)) mask[c] = 1
+            // 2 はこの視点で記録済みの印。他の視点が既に見たマス (1) も独立して記録する。
+            if (mask[c] !== 2 && slope >= best && (slope >= canopy || cover <= woodDepth) && (slope >= fence || k <= peekUntil)) {
+                mask[c] = 2
+                cells[count++] = c
+            }
             if (kind === WOOD_SPARSE || kind === WOOD_DENSE) {
                 canopy = Math.max(canopy, (g + treeHeight - z) / d)
                 cover += kind === WOOD_DENSE ? 2 : 1
@@ -172,6 +203,8 @@ function castSource(vision: VisionMap, source: VisionSource, mask: Uint8Array) {
             if (k > 1) { const ridge = (g - z) / d; if (ridge > best) best = ridge }
         }
     }
+    for (let i = 0; i < count; i++) mask[cells[i]!] = 1
+    vision.sight[index] = { origin, army: source.army, eye: source.eye, rays, steps, cells, count }
 }
 
 /** 兵は自分のすぐ周りが常に分かる（視点の隊長から隠れていても、目の前の敵には気づく）。 */
@@ -231,6 +264,7 @@ function finishCycle(battle: Battle, instant: boolean) {
 function beginCycle(battle: Battle) {
     const { vision } = battle
     vision.sources = collectSources(battle)
+    if (vision.sight.length > vision.sources.length) vision.sight.length = vision.sources.length
     vision.cursor = 0
     vision.pending = true
     vision.timer = VISION.interval
@@ -249,7 +283,7 @@ export function updateVision(battle: Battle, dt: number) {
     const end = Math.min(vision.sources.length, vision.cursor + quota)
     for (; vision.cursor < end; vision.cursor++) {
         const source = vision.sources[vision.cursor]!
-        castSource(vision, source, vision.drafts[source.army])
+        castSource(vision, source, vision.cursor)
     }
     if (vision.cursor >= vision.sources.length) finishCycle(battle, false)
 }
@@ -257,8 +291,9 @@ export function updateVision(battle: Battle, dt: number) {
 /** 今すぐ視界を計算し直す（開戦前の配置中は時間が進まないので、見えなくなった敵はすぐ隠す）。 */
 export function refreshVision(battle: Battle, instant = true) {
     const { vision } = battle
+    invalidateSight(vision)
     beginCycle(battle)
-    for (const source of vision.sources) castSource(vision, source, vision.drafts[source.army])
+    for (let i = 0; i < vision.sources.length; i++) castSource(vision, vision.sources[i]!, i)
     finishCycle(battle, instant)
 }
 

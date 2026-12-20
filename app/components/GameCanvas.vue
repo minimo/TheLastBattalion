@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import QualitySelector from './QualitySelector.vue'
+import { useGraphicsStore } from '~/stores/graphics'
 import { useGameStore } from '~/stores/game'
 import { useBattleInput } from '~/composables/useBattleInput'
 import TimePlate from './TimePlate.vue'
@@ -63,6 +65,8 @@ const input = useBattleInput(gameStore)
 const { contextMenuRef, contextMenu, handleContextMenuAction } = input
 
 let scene: GameScene | null = null
+const graphics = useGraphicsStore()
+watch(() => graphics.quality, quality => scene?.setQuality(quality))
 let disposed = false
 const ready = ref(false)
 const loadError = ref('')
@@ -167,7 +171,7 @@ const onKey = (event: KeyboardEvent) => {
     dismissSplash()
     return
   }
-  if (gameStore.status === 'title' ||deploying.value || event.target instanceof HTMLInputElement) return
+  if (gameStore.status === 'title' || deploying.value || (event.target instanceof HTMLInputElement && event.code !== 'Escape')) return
   if (event.code === 'Space') {
     event.preventDefault()
     gameStore.togglePause()
@@ -191,7 +195,7 @@ onMounted(async () => {
   try {
     const { createGameScene } = await import('~/render/gameScene')
     if (disposed || !canvasRef.value) return
-    const created = await createGameScene({ canvasEl: canvasRef.value, gameStore, input })
+    const created = await createGameScene({ canvasEl: canvasRef.value, gameStore, input, quality: graphics.quality })
     if (disposed) { created.destroy(); return }
     scene = created
     ready.value = true
@@ -298,6 +302,7 @@ onUnmounted(() => {
                 <span v-for="weather in WEATHER_CHOICES" :key="weather" :class="{ 'is-reserved': selectedWeather !== weather }" :aria-hidden="selectedWeather !== weather">{{ WEATHER_DESCRIPTION[weather] }}</span>
               </p>
             </fieldset>
+            <QualitySelector />
             <button type="submit" class="start-button">部隊編成へ <span aria-hidden="true">→</span></button>
             <div class="seed-options">
               <button type="button" class="seed-button" :aria-expanded="seedEntry" aria-controls="seed-entry" @click="toggleSeedEntry"><span aria-hidden="true">{{ seedEntry ? '−' : '+' }}</span> 特定の戦場を指定（SEED）</button>

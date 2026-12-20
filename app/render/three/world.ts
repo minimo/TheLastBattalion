@@ -1,9 +1,11 @@
 import * as THREE from 'three'
+import { createBridgeBatches } from './bridgeBatches'
 import { createForest, createStumps } from './forest'
 import { TILE, TILE_PX } from '../../game/constants'
 import type { Fort } from '../../types/game'
 import { BRIDGE_HEIGHT, createHeightfield } from './heightfield'
 import { createLandscape, LANDSCAPE_RADIUS, TERRAIN_CENTER } from './landscape'
+import { createWaterMaterial } from './terrainSurface'
 import { createTerrainMeshes } from './terrainMesh'
 import { createScenery } from './scenery'
 import type { ModelKit } from './models'
@@ -45,11 +47,12 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
     }
     const { terrain, surroundings } = terrainMeshes
     group.add(terrain, surroundings)
-    const scenery = createScenery(grid, reserved, landscape, field.heightAt, kit, theme)
+    const scenery = createScenery(grid, reserved, landscape, field.heightAt, theme)
     group.add(scenery.group)
 
     const trees: { x: number; z: number; h: number; scale: number }[] = []
-    const bridges: THREE.Object3D[] = []
+    const bridges = createBridgeBatches(kit)
+    group.add(bridges.group)
     for (let j = 0; j < grid.length; j++) for (let i = 0; i < grid[j]!.length; i++) {
         const t = grid[j]![i]!, x = i * TILE_PX, z = j * TILE_PX
         if (t === TILE.BRIDGE) {
@@ -84,8 +87,7 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
                     ramp.position.z = end * 12 - .5 * Math.sin(ramp.rotation.x)
                 }
             }
-            group.add(bridge)
-            bridges.push(bridge)
+            bridges.add(bridge)
         }
         // 湿地では、沼になったマスに木を立てない。
         if (mapType !== 'forest' && (t === TILE.WOOD || t >= 31 && t <= 41) && !reserved(x, z) && !(marsh && marshCell(marsh, x, z))) {
@@ -102,6 +104,7 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
             }
         }
     }
+    bridges.finish()
     // 森林: 遠景の端まで、すべての林のマスに木を1本ずつ立て、陣地の周りの伐採地には切り株を残す。
     const stumps: typeof trees = []
     if (mapType === 'forest') for (let j = 0; j < grid.length; j++) for (let i = 0; i < grid.length; i++) {
@@ -132,24 +135,25 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
     const waterGeometry = new THREE.PlaneGeometry(LANDSCAPE_RADIUS * 2, LANDSCAPE_RADIUS * 2)
     waterGeometry.rotateX(-Math.PI / 2)
     waterGeometry.translate(TERRAIN_CENTER, 0, TERRAIN_CENTER)
-    const waterMaterial = new THREE.MeshStandardMaterial({ color: theme.water.color, roughness: theme.water.roughness, metalness: theme.water.metalness, transparent: true, opacity: theme.water.opacity })
-    if (!theme.water.frozen) waterMaterial.onBeforeCompile = shader => {
-        shader.uniforms.time = { value: 0 }
-        waterMaterial.userData.shader = shader
-        shader.vertexShader = 'varying vec3 riverPosition;\n' + shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nriverPosition = position;')
-        shader.fragmentShader = 'uniform float time; varying vec3 riverPosition;\n' + shader.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\nfloat ripple = sin(riverPosition.x * 1.3 + riverPosition.z * .7 - time * 1.6) * sin(riverPosition.z * 1.7 - riverPosition.x * .4 + time);\ndiffuseColor.rgb += ripple * .006;')
-    }
+    const { material: waterMaterial, update } = createWaterMaterial(theme.water, kit.surfaces.detail)
     const water = new THREE.Mesh(waterGeometry, waterMaterial)
     group.add(water)
-    return { group, field, mapType, theme, pickables: [terrain, surroundings, water, ...bridges], fellTrees: forest.fell, regrowTrees: forest.regrow,
-        /** カメラの位置に合わせて、木と地面の細かさを切り替える。 */
-        updateDetail(camera: THREE.Vector3) { forest.update(camera); terrainMeshes.update(camera) },
-        update(time: number) {
-        const shader = waterMaterial.userData.shader
-        if (shader) shader.uniforms.time.value = time
-    }, destroy() {
-        terrainMeshes.destroy(); scenery.destroy(); waterGeometry.dispose(); waterMaterial.dispose()
-        forest.destroy(); stumpMesh.destroy(); reeds?.destroy()
-        group.removeFromParent()
-    } }
+    const lastCamera = new THREE.Vector3(Infinity, 0, 0)
+    let lastScale = 0, lastDensity = 0
+    return { group, field, mapType, theme, pickables: [terrain, surroundings, water, bridges.group], fellTrees: forest.fell, regrowTrees: forest.regrow, cullTrees: forest.cull,
+        updateDetail(camera: THREE.Vector3, scale: number, density: number) {
+            // 画質変更・リサイズ時は、静止中でも区画の詳細度を更新する。
+            if (scale === lastScale && density === lastDensity && lastCamera.distanceToSquared(camera) < 64) return
+            lastCamera.copy(camera)
+            lastScale = scale; lastDensity = density
+            forest.update(camera, scale); terrainMeshes.update(camera, scale)
+            bridges.update(camera, scale); scenery.update(camera, scale, density)
+        },
+        update,
+        destroy() {
+            terrainMeshes.destroy(); scenery.destroy(); bridges.destroy(); waterGeometry.dispose(); waterMaterial.dispose()
+            forest.destroy(); stumpMesh.destroy(); reeds?.destroy()
+            group.removeFromParent()
+        },
+    }
 }

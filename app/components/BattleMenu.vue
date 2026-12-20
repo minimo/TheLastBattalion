@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import QualitySelector from './QualitySelector.vue'
 import { ref } from 'vue'
 import { useGameStore } from '~/stores/game'
 import type { Army, UnitType } from '~/types/game'
@@ -35,6 +36,8 @@ const copySeed = async () => {
       <p>{{ modeName }} · {{ mapName }}</p>
       <p class="seed">SEED <code>{{ gameStore.seed }}</code><button class="small wood-control" @click="copySeed">{{ copied ? 'コピーしました' : 'コピー' }}</button></p>
     </div>
+
+    <QualitySelector parchment />
 
     <div class="menu-group">
       <span class="menu-label">戦況</span>
