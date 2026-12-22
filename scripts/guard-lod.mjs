@@ -46,12 +46,18 @@ export function guardLods(bones) {
         const rings = rows.map(([x, y, z, w, d], j) => {
             const low = rows[Math.max(0, j - 1)],
                 high = rows[Math.min(rows.length - 1, j + 1)]
-            const tilt = (low[3] - high[3]) / Math.max(1, high[1] - low[1])
+            const height = Math.max(1, high[1] - low[1])
             return Array.from({ length: count }, (_, i) => {
                 const angle = ((i + (count === 3 ? 0 : 0.5)) * Math.PI * 2) / count
                 const a = Math.sin(angle),
                     b = Math.cos(angle)
-                return { p: xyz(x + w * a, y, z + d * b), n: xyz(a, tilt, b) }
+                // Surface normal perpendicular to both the elliptical ring and
+                // the longitudinal tangent, including the shift of its centre.
+                const dx = high[0] - low[0] + (high[3] - low[3]) * a
+                const dz = high[2] - low[2] + (high[4] - low[4]) * b
+                const nx = a / w,
+                    nz = b / d
+                return { p: xyz(x + w * a, y, z + d * b), n: xyz(nx, -(nx * dx + nz * dz) / height, nz) }
             })
         })
         const band = (ring, color) => ring.map(({ p, n }) => vertex(p, n, color, bone, shade))
@@ -244,18 +250,18 @@ export function guardLods(bones) {
             h,
             tiny
                 ? [
-                      [-3, 143, 10, 13, 16],
-                      [-3, 154, 11, 16, 18],
-                      [-3, 160, 11, 16, 18],
-                      [-3, 175, 10, 7, 9],
+                      [-3, 143, 11, 12, 15],
+                      [-3, 155, 11, 15, 17],
+                      [-3, 159, 11, 15, 17],
+                      [-3, 175, 9, 8, 9],
                   ]
                 : [
-                      [-3, 143, 10, 9, 12],
-                      [-3, 155, 11, 12, 16],
+                      [-3, 143, 11, 10, 13],
+                      [-3, 155, 11.5, 12.4, 16.5],
                       [-3, 159, 10, 12.6, 16],
-                      [-3, 167, 10, 11.6, 14],
-                      [-3, 172, 10, 8, 10],
-                      [-3, 174.9, 10, 4, 5],
+                      [-3, 167, 9, 11.8, 14],
+                      [-3, 172, 9, 8.2, 10],
+                      [-3, 174.9, 9, 3, 4],
                   ],
             tiny ? ['plate', 'black', 'plate'] : ['plate', 'black', 'plate', 'plate', 'plate'],
             tiny ? 3 : n,
@@ -275,7 +281,7 @@ export function guardLods(bones) {
             for (const side of [-1, 1])
                 for (const x of [2, 4.5, 7]) {
                     const u = x * side - 3
-                    const z = 26.7 - 0.033 * x * x
+                    const z = 27.1 - 0.041 * x * x
                     face(
                         [xyz(u - 0.5, 149, z), xyz(u + 0.5, 149, z), xyz(u + 0.5, 153, z + 0.7), xyz(u - 0.5, 153, z + 0.7)],
                         front,
@@ -384,12 +390,12 @@ export function guardLods(bones) {
                 knee = xyz(s * 16, 46, s < 0 ? 22 : -8),
                 ankle = xyz(s * 16, 10, z)
             rod('Thigh' + side, hip, knee.clone().lerp(hip, -0.115), 10, 7.5, 'plate', limb)
-            rod('Shin' + side, knee.clone().lerp(ankle, -0.1), ankle.clone().lerp(knee, -0.1), 7.1, 5.3, 'plate', limb)
+            rod('Shin' + side, knee.clone().lerp(ankle, -0.1), ankle.clone().lerp(knee, -0.1), 7.9, 5.2, 'plate', limb)
             tube(
                 'Boot' + side,
                 [
-                    [s * 18, 0, z + 6, 7.4, 16],
-                    [s * 16, 12, z + 1, 6.3, 9],
+                    [s * 18, 0, z + 6, 7.7, 16.5],
+                    [s * 16, 12, z + 1, 6.4, 9.5],
                 ],
                 ['iron'],
                 close ? 6 : tiny ? 3 : 4,
@@ -400,8 +406,8 @@ export function guardLods(bones) {
                     'Shin' + side,
                     [
                         [s * 16, 40, knee.z, 6, 7],
-                        [s * 16, 45, knee.z, 8, 9],
-                        [s * 16, 46.5, knee.z, 8, 9],
+                        [s * 16, 45, knee.z + 1, 8.4, 9.5],
+                        [s * 16, 46.5, knee.z + 1, 8.4, 9.5],
                         [s * 16, 51, knee.z, 7, 8],
                     ],
                     ['iron', 'ridge', 'plate'],
@@ -409,7 +415,7 @@ export function guardLods(bones) {
                 )
                 for (const [y, w] of [
                     [18, 6.45],
-                    [36, 7.9],
+                    [36, 8.2],
                 ]) {
                     const d = ankle.clone().lerp(knee, (y - 10) / 36).z
                     tube(

@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { rigs, types as TYPES } from './troopRig'
+import { rigs, types as TYPES, type TroopRig } from './troopRig'
 import type { Army, Arrow, Soldier, SpentArrow } from '../../types/game'
 import {
     createArrowGeometry,
@@ -31,6 +31,9 @@ export interface ArmyRenderStats {
     renderedSoldiers: number
     culledSoldiers: number
     shadowSoldiers: number
+    shadowOnlySoldiers: number
+    shadowChanged: boolean
+    shadowTriangles: number
     cells: number
     matrixCompositions: number
     matrixWrites: number
@@ -68,6 +71,9 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
         renderedSoldiers: 0,
         culledSoldiers: 0,
         shadowSoldiers: 0,
+        shadowOnlySoldiers: 0,
+        shadowChanged: false,
+        shadowTriangles: 0,
         cells: 0,
         matrixCompositions: 0,
         matrixWrites: 0,
@@ -148,8 +154,13 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
         if (target.write(index, matrix, offset)) stats.matrixWrites++
     }
     const finish = (target: InstanceBuffer, count: number) => {
-        stats.dirtyMatrixBytes += target.finish(count)
+        const countChanged = target.mesh.count !== count
+        const bytes = target.finish(count)
+        stats.dirtyMatrixBytes += bytes
+        if (target.mesh.castShadow && (countChanged || bytes > 0)) stats.shadowChanged = true
     }
+    // Store indices and final (including wading) heights, not references to soldiers.
+    const shadowTail: number[] = []
     const out = new THREE.Matrix4()
     const position = new THREE.Vector3(),
         scale = new THREE.Vector3(),
@@ -190,6 +201,12 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
             stats.cells = visibility.cellCount
             stats.unitLods.fill(0)
             for (const army of ARMIES) banners[army].nearCount = banners[army].farCount = 0
+            shadowTail.length = 0
+            const submit = (s: Soldier, model: TroopRig, y: number, cast: boolean, shadowOnly = false) => {
+                const level = units.write(s, y, battleTime, heightAt, visibility, cast, shadowOnly, model)
+                stats.unitLods[level] = stats.unitLods[level]! + 1
+                if (model.id === -1) stats.guardLods[level] = stats.guardLods[level]! + 1
+            }
             let ringCount = 0
             for (let soldierIndex = 0; soldierIndex < soldiers.length; soldierIndex++) {
                 const s = soldiers[soldierIndex]!
@@ -198,13 +215,13 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
                     stats.culledSoldiers++
                     continue
                 }
-                const classification = visibility.classify(s, soldierIndex, radiusOf(s), model.height)
+                const classification = visibility.classify(s, soldierIndex, model.height)
                 if (!classification) {
                     stats.culledSoldiers++
                     continue
                 }
                 stats.renderedSoldiers++
-                const shadow = classification === 2
+                const shadow = classification >= 2
                 if (shadow) stats.shadowSoldiers++
                 const dead = s.state === 'dead'
                 const ground = visibility.ground(soldierIndex)
@@ -220,9 +237,8 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
                     ringMatrix.makeScale(size, 1, size).setPosition(s.x, ground + 0.6, s.y)
                     write(rings, ringCount++, ringMatrix.elements)
                 }
-                const level = units.write(s, y, battleTime, heightAt, visibility, shadow)
-                stats.unitLods[level] = stats.unitLods[level]! + 1
-                if (model.id === -1) stats.guardLods[level] = stats.guardLods[level]! + 1
+                if (classification === 3) shadowTail.push(soldierIndex, y)
+                else submit(s, model, y, shadow)
                 if (dead || !leaderIds.has(s.id)) continue
                 const size = model.height / (mounted ? 24 : 17)
                 let pose = poses.get(s)
@@ -286,9 +302,17 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
                         stats.matrixWrites++
                 }
             }
+            // Stable partition across all batches, without another draw or pose upload.
+            stats.shadowOnlySoldiers = shadowTail.length / 2
+            for (let i = 0; i < shadowTail.length; i += 2) {
+                const s = soldiers[shadowTail[i]!]!
+                submit(s, rigs[s.owner][s.type], shadowTail[i + 1]!, true, true)
+            }
             const poseUpload = units.finish()
             stats.detailedGuards = stats.guardLods[0]!
             stats.mediumGuards = stats.guardLods[1]!
+            stats.shadowChanged = poseUpload.shadowChanged
+            stats.shadowTriangles = poseUpload.shadowTriangles
             stats.dirtyPoseBytes = poseUpload.bytes
             stats.guardChanged = poseUpload.changed || poseUpload.bytes > 0
             finish(rings, ringCount)

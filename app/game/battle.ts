@@ -1186,11 +1186,32 @@ function keepTogether(battle: Battle, company: Company, squads: Squad[]) {
  * 中隊のほかの小隊の隊長から、離れてよい距離より離れる向きへ動こうとした兵を引き止める（縁に沿う歩みと、近づく歩みはそのまま）。
  * 小隊長は離れてよい距離まで、兵は小隊長から離れてよい距離をさらに足した所まで。x, y は動く前の位置。
  */
-function holdTether(battle: Battle, s: Soldier, x: number, y: number) {
+function holdTether(battle: Battle, s: Soldier, x: number, y: number, dt: number) {
     const tether = battle.tether.get(s.squadId)
     if (!tether || s.desertion) return
     const squad = battle.squadById.get(s.squadId)!
     const extra = s.id === squad.leaderId ? 0 : cohesionRadius(squad)
+    // 幟を引き継いだ隊長がすでに範囲外なら、距離の超過が最大の相手と半分ずつ歩み寄る。
+    // ほかの小隊との距離はこの後の通常の判定でも制限する。
+    if (s.id === squad.leaderId) {
+        let gap = 0, target: Point | undefined
+        for (const { anchor, limit } of tether) {
+            const excess = Math.hypot(x - anchor.x, y - anchor.y) - limit
+            if (excess > gap) { gap = excess; target = anchor }
+        }
+        if (target && gap > .01) {
+            const dx = target.x - x, dy = target.y - y
+            const step = Math.min(gap / 2, walkSpeed(battle, s, dx, dy) * dt)
+            const distance = Math.hypot(dx, dy)
+            const nx = x + dx * step / distance, ny = y + dy * step / distance
+            // 自力で既にそれ以上近づいている場合は元の進み方を保つ。
+            if (Math.hypot(target.x - s.x, target.y - s.y) > distance - step && !impassable(battle, nx, ny)) {
+                s.x = nx; s.y = ny
+                s.moving = step > .01
+                if (s.moving && s.state === 'advance') s.heading = Math.atan2(dx, dy)
+            }
+        }
+    }
     // ほとんどの兵はどの相手の縁も越えていないので、先にそれだけを確かめる（下と同じ判定）。
     let crossed = false
     for (const { anchor, limit } of tether) {
@@ -2641,8 +2662,11 @@ function advanceMarch(battle: Battle, squad: Squad, post: SquadPost, dt: number)
     const remaining = Math.hypot(post.anchor.x - march.x, post.anchor.y - march.y)
     // 進む先: まっすぐ行ければ持ち場へ、川や柵にかかるなら経路の次の地点へ。
     let tx = post.anchor.x, ty = post.anchor.y
-    if (remaining > 1 && !isClearLine(battle, march.x, march.y, tx, ty)) {
-        const path = battle.paths.request(march.x, march.y, post.goal, post.goalKey, 'foot')
+    // 旋回だけでも前列はマスの境界をまたぐ。歩みを再開するまでは旋回開始時の位置から経路を引く。
+    if (march.turnOrigin && march.turnOrigin.goalKey !== post.goalKey) march.turnOrigin = undefined
+    const origin = march.turnOrigin ?? march
+    if (remaining > 1 && !isClearLine(battle, origin.x, origin.y, tx, ty)) {
+        const path = battle.paths.request(origin.x, origin.y, post.goal, post.goalKey, 'foot')
         const next = path?.[1] ?? path?.[0]
         if (next) { tx = next.x; ty = next.y }
     }
@@ -2657,6 +2681,8 @@ function advanceMarch(battle: Battle, squad: Squad, post: SquadPost, dt: number)
         assignSlotsByPosition(squad, members)
         diff = angleDiff(want, march.facing)
     }
+    if (remaining > 1 && Math.abs(diff) > PIKEMAN.wheelAngle) march.turnOrigin ??= { x: march.x, y: march.y, goalKey: post.goalKey }
+    else march.turnOrigin = undefined
     if (Math.abs(diff) > .01) {
         // 隊列の中心を軸に向きを変える。両端の兵が付いて来られる速さまでしか回らない。
         const center = toWorld(march, march.facing, -half, 0)
@@ -2740,7 +2766,7 @@ export function updateBattle(battle: Battle, dt: number) {
         const x = s.x, y = s.y
         updateSoldier(battle, s, dt)
         separate(battle, s)
-        holdTether(battle, s, x, y)
+        holdTether(battle, s, x, y, dt)
         // 速度はなめらかにならして持つ（押し合いの小刻みな動きで予測がぶれないように）。
         if (dt > 0) { s.vx += ((s.x - x) / dt - s.vx) * .3; s.vy += ((s.y - y) / dt - s.vy) * .3 }
         s.gait += Math.hypot(s.vx, s.vy) * dt

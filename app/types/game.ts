@@ -168,7 +168,14 @@ export interface Squad {
      * 槍兵の部隊が隊列を保って進むときの、隊列の前列中央と向き（行き先へ向かって動く）。
      * 兵は各自の持ち場ではなく、ここを基準にした持ち場へ向かうので、横隊を崩さずに進む。
      */
-    march: { x: number; y: number; facing: number; moving: boolean } | null
+    march: {
+        x: number
+        y: number
+        facing: number
+        moving: boolean
+        /** 足を止めて旋回している間だけ、経路の始点を固定する。 */
+        turnOrigin?: Point & { goalKey: string }
+    } | null
     /** 砦から出た増援が、加わる中隊にまだ着いていないか（着くまでは中隊の小隊どうしの距離の決まりに入らない）。 */
     arriving: boolean
     /** 行動（中隊に入らない小隊だけが使う。中隊の小隊は中隊の行動に従う）。 */

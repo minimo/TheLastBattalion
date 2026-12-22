@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { METER } from '../../game/dimensions'
+import { gaitPhase, type GaitState } from './troopGait'
 import type { Soldier } from '../../types/game'
 import type { GuardClips } from './guardModel'
 
@@ -16,18 +16,20 @@ type Surface = (x: number, z: number) => number
 
 // Rows address the baked 60 Hz texture. Distance, never wall time, drives footfalls.
 export class GuardMotion {
-    private history = new WeakMap<Soldier, { hp: number; hit: number; running: boolean }>()
+    private history = new WeakMap<Soldier, GaitState & { hp: number; hit: number }>()
+    travelling = false
     row = 0
     incline = 0
     blend = 0
-    sample(clips: GuardClips, s: Soldier, time: number, surface: Surface, sampleSlope = true) {
+    sample(clips: GuardClips, s: Soldier, time: number, surface: Surface, sampleSlope = true, offset = 0) {
         let state = this.history.get(s)
         if (!state) {
-            state = { hp: s.hp, hit: -Infinity, running: false }
+            state = { hp: s.hp, hit: -Infinity, shift: 0 }
             this.history.set(s, state)
         }
         if (state.hp > s.hp) state.hit = time
         state.hp = s.hp
+        this.travelling = false
         this.incline = this.blend = 0
         const combat = s.state === 'fight' || s.state === 'assault'
         if (s.state === 'dead') {
@@ -40,10 +42,10 @@ export class GuardMotion {
         } else if (time - state.hit < 0.55) {
             this.row = clips.Hit.start + Math.round((time - state.hit) * 60)
         } else if (s.moving) {
-            state.running = Math.hypot(s.vx, s.vy) > (state.running ? 8 : 10)
+            this.travelling = true
+            const phase = gaitPhase(state, s, s.vx * s.vx + s.vy * s.vy, false, 0.01, offset)
             const name = state.running ? 'Run' : 'Walk'
-            const stride = (state.running ? 1.95 : 1.24) * METER
-            const frame = Math.round(((s.gait / stride) % 1) * clips[name].frames)
+            const frame = Math.round(phase * clips[name].frames)
             this.row = clips[name].start + frame
             if (!sampleSlope) return
             const dx = Math.sin(s.heading),

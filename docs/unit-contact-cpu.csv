@@ -1,0 +1,7 @@
+workload,variant,min_us,median_us,max_us
+select-2400,baseline,291.51,300.29,310.32
+select-2400,current,142.73,146.90,164.71
+rest-12,baseline,100.66,107.03,115.86
+rest-12,current,18.09,19.77,22.48
+turn-12,baseline,123.58,131.50,135.19
+turn-12,current,122.90,128.62,132.99

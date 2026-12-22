@@ -4,6 +4,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Soldier } from '../../app/types/game'
 import { createArmyRenderer } from '../../app/render/three/army'
+import { packPose, troopSeed } from '../../app/render/three/troopVariation'
+import { shadowIndex } from '../../app/render/three/troopShadow'
 import { GUARD_LOD, GuardMotion } from '../../app/render/three/guard'
 import { createGuardCore, guardModel, type loadGuard } from '../../app/render/three/guardModel'
 
@@ -76,6 +78,16 @@ function setup(loader: typeof loadGuard = async () => model()) {
 }
 
 describe('guard animation atlas', () => {
+    it('keeps coincident shadow vertices separate when either joint or the blend differs', () => {
+        const g = new THREE.BufferGeometry()
+        g.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(15), 3))
+        g.setAttribute('guardJoints', new THREE.Uint8BufferAttribute([1, 2, 80, 3, 2, 80, 1, 3, 80, 1, 2, 81, 1, 2, 80], 3))
+        g.setIndex([4, 1, 2, 0, 1, 2, 4, 2, 3])
+        const result = shadowIndex(g, { start: 3, count: 6 }, false)
+        expect(result.index).toBe(g.index)
+        expect([...result.index.array]).toEqual([4, 1, 2, 0, 1, 2, 0, 2, 3])
+        g.dispose()
+    })
     it('keeps the five levels and both shadow silhouettes on one rig', () => {
         const asset = model()
         const [high, medium, shadow] = asset.ranges
@@ -137,7 +149,9 @@ describe('guard animation atlas', () => {
             const joints = geometry.getAttribute('guardJoints')
             const position = geometry.getAttribute('position')
             const builtIn = pack === asset.core
+            const surface = geometry.getAttribute('guardSurface')
             for (const range of builtIn ? pack.ranges : pack.ranges.slice(0, 2)) {
+                let cloth = false
                 const shield = new THREE.Box3(),
                     wings = new THREE.Box3()
                 const point = new THREE.Vector3(),
@@ -147,12 +161,15 @@ describe('guard animation atlas', () => {
                     point.fromBufferAttribute(position, j)
                     const joint = joints.getX(j)
                     if (joint === 13 && point.y > tip.y) tip.copy(point)
+                    if (surface.getZ(j)) cloth = true
                     if (joint !== 10) continue
+                    if (surface.getZ(j) || surface.getW(j)) throw Error('Shield colour varies with ID')
                     const v = builtIn ? uv.getY(j) : 1 - uv.getY(j)
                     const tile = Math.floor(uv.getX(j) * 4) + 4 * Math.floor(v * 4)
                     if (tile === 10) shield.expandByPoint(point)
                     if (tile === 11) wings.expandByPoint(point)
                 }
+                expect(cloth).toBe(true)
                 // The coarse shield includes the border in its enamel surface.
                 const center = new THREE.Vector3()
                 expect(shield.getCenter(center).distanceTo(new THREE.Vector3(-0.247, 1.054, 0.48))).toBeLessThan(0.012)
@@ -266,10 +283,14 @@ describe('guard animation atlas', () => {
         motion.sample(asset.clips, s, 22, (_, z) => z * slope)
         expect(motion.incline).toBe(asset.clips.WalkDown.start + 15)
         expect(motion.blend).toBe(1)
+        // Changing stride length must not swap the planted foot.
         s.vy = 15
-        s.gait = 7.8
         motion.sample(asset.clips, s, 23, flat)
-        expect(motion.row).toBe(asset.clips.Run.start)
+        const quarterRun = asset.clips.Run.start + Math.round(asset.clips.Run.frames / 4)
+        expect(motion.row).toBe(quarterRun)
+        s.gait += 7.8
+        motion.sample(asset.clips, s, 24, flat)
+        expect(motion.row).toBe(quarterRun)
         expect(motion.blend).toBe(0)
         asset.dispose()
     })
@@ -301,13 +322,14 @@ describe('army guard integration', () => {
     it('keeps the same pose through every transition including pending HD, low quality and shadowless overview', async () => {
         const load = vi.fn(async () => model())
         const { update, visible, view, r } = setup(load)
-        const list = [soldier(1, { state: 'fight', swing: 0.45 })]
+        const list = [soldier(15, { state: 'fight', swing: 0.45 })]
         const expectLod = (distance: number, name: string) => {
             update(list, distance)
             expect(visible().map((m) => m.geometry.name)).toEqual([name])
             const geo = visible()[0]!.geometry
             expect(geo.instanceCount).toBe(1)
-            expect(geo.getAttribute('guardPose').getX(0)).toBe(256)
+            expect(geo.getAttribute('guardRoot').getW(0)).toBe(256)
+            expect(geo.getAttribute('guardPose').getY(0)).toBe(packPose(troopSeed(15), 0))
             expect(geo.getAttribute('guardRoot').getY(0)).toBeCloseTo(0.025)
         }
         expectLod(1500, 'guard:far')
@@ -377,7 +399,7 @@ describe('army guard integration', () => {
         s.state = 'dead'
         update([s], 30, 6, ids)
         expect(visible()).toEqual([mesh])
-        expect(mesh.geometry.getAttribute('guardPose').getX(0)).toBe(457)
+        expect(mesh.geometry.getAttribute('guardRoot').getW(0)).toBe(457)
         expect(mesh.geometry.getAttribute('guardRoot').getY(0)).toBeCloseTo(0.025 - 2.2)
         s.deathTime = -Infinity
         update([s])

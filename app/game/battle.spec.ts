@@ -27,6 +27,12 @@ const makeBattle = (seed: string, mode: BattleMode = 'field', mapType: MapType =
     return createBattle(mapGrid, createMulberry32(hashString(seed) ^ 99), mode, plan ? { player: plan } : {})
 }
 
+/** 地形や布陣で所要時間が変わる行動は、完了した瞬間を調べる。 */
+function runUntil(battle: ReturnType<typeof makeBattle>, seconds: number, done: () => boolean) {
+    for (let frame = 0; frame < seconds * 30 && !done(); frame++) updateBattle(battle, 1 / 30)
+    expect(done(), `${seconds}秒以内に完了`).toBe(true)
+}
+
 /** 小隊を中隊から外す（中隊の範囲に縛られない、小隊だけの動きを試すため）。 */
 const leaveCompany = (battle: ReturnType<typeof makeBattle>, squad: Squad) => {
     const company = battle.companyById.get(squad.companyId)
@@ -506,27 +512,32 @@ describe('矢と補給', () => {
         const target = { x: archers.center.x + 60, y: archers.center.y }
         orderMove(battle, archers.id, target)
         battle.members.get(archers.id)!.forEach(s => { s.arrows = 5 })
+        const anchor = { ...archers.anchor }
         orderResupply(battle, archers.id)
-        run(battle, 60)
+        expect(archers.order).toBe('resupply')
+        runUntil(battle, 90, () => archers.order !== 'resupply')
         expect(archers.order).toBe('move')
+        expect(archers.anchor).toEqual(anchor)
+        expect(battle.members.get(archers.id)!.every(s => s.arrows === s.maxArrows)).toBe(true)
     }, 120000)
 
     it('補給部隊が前線の弓兵に矢を届ける', () => {
         const battle = makeBattle('777777')
         orderArmy(battle, 'cpu', 'hold')
         const archers = battle.squads.find(sq => sq.owner === 'player' && sq.type === 'archer')!
-        const supply = battle.squads.find(sq => sq.owner === 'player' && sq.type === 'supply')!
-        expect(supply.order).toBe('support')
+        const supplies = battle.squads.filter(sq => sq.owner === 'player' && sq.type === 'supply')
+        expect(supplies.length).toBeGreaterThan(0)
+        expect(supplies.every(sq => sq.order === 'support')).toBe(true)
         run(battle, .1)
         // 半分だけ矢が減った状態（自陣へ戻る基準には届かない）
         battle.members.get(archers.id)!.forEach(s => { s.arrows = ARROWS_PER_ARCHER / 2 })
-        const before = battle.members.get(archers.id)!.reduce((n, s) => n + s.arrows, 0)
-        run(battle, 40)
-        const after = battle.members.get(archers.id)!.reduce((n, s) => n + s.arrows, 0)
+        const arrows = () => battle.members.get(archers.id)!.reduce((n, s) => n + s.arrows, 0)
+        const before = arrows()
+        runUntil(battle, 60, () => archers.order === 'resupply' || arrows() > before + 200)
         expect(archers.order).not.toBe('resupply')
-        expect(after).toBeGreaterThan(before + 200)
-        // 補給を1回分使っている
-        expect(supply.supplies).toBeLessThan(supply.maxSupplies)
+        expect(arrows()).toBeGreaterThan(before + 200)
+        // 複数の補給部隊のうち、先に着いた小隊が矢を渡す。
+        expect(supplies.some(sq => sq.servingId === archers.id && sq.supplies < sq.maxSupplies)).toBe(true)
     }, 120000)
 
 })
@@ -556,12 +567,9 @@ describe('部隊の体力', () => {
         run(battle, .1)
         expect(squad.order).toBe('resupply')
         // 元の指示に戻った時点の体力を見る（陣へ戻る道のりでまた減るため）。
-        let resumed = -1
-        for (let t = 0; t < 70 && resumed < 0; t += 1 / 30) {
-            updateBattle(battle, 1 / 30)
-            if (squad.order === 'formation') resumed = squad.stamina
-        }
-        expect(resumed).toBeGreaterThan(STAMINA.max - 5)
+        runUntil(battle, 90, () => squad.order !== 'resupply')
+        expect(squad.order).toBe('formation')
+        expect(squad.stamina).toBeGreaterThan(STAMINA.max - 5)
     }, 120000)
 
     it('補給部隊は回数を使い切ったら自陣へ戻り、回数を積み直す', () => {
@@ -1077,10 +1085,12 @@ describe('川', () => {
         for (let i = 0; i < 40 && squad.march!.moving && Math.hypot(squad.march!.x - goal.x, squad.march!.y - goal.y) > 40; i++) {
             const { x, y } = squad.march!
             run(battle, 5)
+            expect(squad.order).toBe('move')
             slowest = Math.min(slowest, Math.hypot(squad.march!.x - x, squad.march!.y - y) / 5)
             waded ||= battle.members.get(squad.id)!.some(s => getPlayableTile(battle.grid, Math.round(s.x / TILE_PX), Math.round(s.y / TILE_PX)) === TILE.WATER)
         }
         expect(waded).toBe(true)
+        expect(Math.hypot(squad.march!.x - goal.x, squad.march!.y - goal.y)).toBeLessThanOrEqual(40)
         // 兵を岸に残すと、隊列は川の中を最低速で這い、0.5px/秒を切る。
         expect(slowest).toBeGreaterThan(.8)
     }, 120000)
@@ -1721,6 +1731,34 @@ describe('中隊のまとまり', () => {
         return worst
     }
 
+    it('隊長交代で広がった小隊間の距離を、幟を瞬間移動させずに縮める', () => {
+        const battle = makeBattle('424242')
+        run(battle, .1)
+        const company = battle.companies.find(c => c.owner === 'player' && companySquads(battle, c.id).length >= 2)!
+        const [first, second, ...others] = companySquads(battle, company.id)
+        for (const other of others) leaveCompany(battle, other)
+        const a = first!, b = second!
+        const leader = battle.byId.get(a.leaderId)!, mate = battle.byId.get(b.leaderId)!
+        const next = battle.members.get(a.id)!.find(s => s !== leader)!
+        // 2小隊だけを残す。前の隊長は範囲の縁、幟を継ぐ兵はその6px外にいる。
+        for (const sq of [a, b]) for (const s of battle.members.get(sq.id)!) {
+            if (s !== mate && s !== next) { s.hp = 0; s.state = 'dead'; s.deathTime = battle.time }
+        }
+        const u = company.layout[a.id]!, v = company.layout[b.id]!
+        const limit = Math.hypot(u.forward - v.forward, u.lateral - v.lateral) + COMPANY.leash
+        leader.x = mate.x + limit; leader.y = mate.y
+        next.x = leader.x + 6; next.y = leader.y
+        const x = next.x
+        orderMove(battle, a.id, { x: x + 80, y: next.y })
+        orderMove(battle, b.id, { x: mate.x - 80, y: mate.y })
+        updateBattle(battle, 1 / 30)
+        expect(a.leaderId).toBe(next.id)
+        expect(next.x).toBeLessThan(x)
+        expect(next.x).toBeGreaterThan(x - 1)
+        run(battle, 1)
+        expect(overreach(battle, company.id)).toBeLessThan(1)
+    })
+
     it('中隊長の小隊だけを遠くへ動かしても、ほかの小隊を置いて行かない', () => {
         const battle = makeBattle('424242')
         const company = battle.companies.find(c => c.owner === 'player' && companySquads(battle, c.id).length >= 2)!
@@ -1784,11 +1822,13 @@ describe('中隊のまとまり', () => {
         orderCompanyAttack(battle, company.id, { companyId: enemy.id })
         const head = battle.squadById.get(company.leaderSquadId)!
         const start = { ...squadPosition(battle, head) }
-        run(battle, 3)
+        const toward = { ...companyPosition(battle, enemy) }
+        run(battle, 6)
         const fighters = companySquads(battle, company.id).filter(sq => sq.type !== 'supply' && sq.type !== 'engineer')
         expect(fighters.every(sq => sq.order === 'attack')).toBe(true)
         const now = squadPosition(battle, head)
         expect(Math.hypot(now.x - start.x, now.y - start.y)).toBeGreaterThan(20)
+        expect(Math.hypot(now.x - toward.x, now.y - toward.y)).toBeLessThan(Math.hypot(start.x - toward.x, start.y - toward.y))
     }, 60000)
 
     it('小隊に個別に遠くへの移動を指示しても、中隊の範囲の縁で止まる', () => {

@@ -117,7 +117,7 @@ try {
                 mesh.frustumCulled = false
                 mesh.position.set((index - 2) * 7.2, (1 - row) * 8.12 - 3.5, -root.getZ(0))
                 rowGroup.add(mesh)
-                ranges[index] = [geo.name, geo.drawRange.count / 3, geo.attributes.guardPose.getX(0)]
+                ranges[index] = [geo.name, geo.drawRange.count / 3, geo.attributes.guardRoot.getW(0)]
             }
             records.push(ranges)
         }

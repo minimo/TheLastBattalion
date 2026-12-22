@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { METER } from '../../game/dimensions'
+import { bodyVariation, colourVariation, poseRows, wearFragment, wearVarying } from './troopVariation'
 import coreData from './assets/guardCore.json'
 
 interface Clip {
@@ -50,6 +51,7 @@ function unpack(bytes: ArrayBuffer, core: boolean) {
     if (!Number.isInteger(count) || count <= 0) throw new Error('Invalid guard indices')
     const index = new Uint16Array(bytes, offset, count)
     geometry.setIndex(new THREE.BufferAttribute(index, 1))
+    applySurface(geometry, core)
     return { header, geometry, offset: offset + index.byteLength }
 }
 // Three columns of a mat3x4 store the transposed affine transform. Each vertex
@@ -61,7 +63,7 @@ attribute vec3 guardJoints;
 attribute vec4 guardPose;
 attribute vec4 guardRoot;
 mat3 guardTurn() {
-    float c = guardRoot.w, s = guardPose.w;
+    float c = guardPose.x, s = guardPose.w;
     return mat3(c,0.,-s, 0.,1.,0., s,0.,c);
 }
 mat3x4 guardBone(int bone, int row) {
@@ -80,54 +82,69 @@ mat3x4 guardFrame(int row) {
     #endif
 }
 mat3x4 guardTransform() {
-    mat3x4 a = guardFrame(int(guardPose.x));
+    mat3x4 a = guardFrame(int(guardRoot.w));
     if (guardPose.z == 0.0) return a;
-    return a + (guardFrame(int(guardPose.y)) - a) * guardPose.z;
+    return a + (guardFrame(int(guardPose.y) & ${poseRows - 1}) - a) * guardPose.z;
 }
 `
 
 // Every triangle of the built-in meshes lies on one palette tile. Resolve
 // the tile once per vertex, keeping the standard physical lighting model.
-function applyPalette(geometry: THREE.BufferGeometry) {
+function applySurface(geometry: THREE.BufferGeometry, core: boolean) {
     const uv = geometry.getAttribute('uv')
     const shade = geometry.getAttribute('color')
-    const color = new THREE.Uint16BufferAttribute(new Uint16Array(3 * uv.count), 3, true)
-    const surface = new THREE.Uint8BufferAttribute(new Uint8Array(2 * uv.count), 2, true)
+    const color = core ? new THREE.Uint16BufferAttribute(new Uint16Array(3 * uv.count), 3, true) : undefined
+    const surface = new THREE.Uint8BufferAttribute(new Uint8Array(4 * uv.count), 4, true)
     const rgb = new THREE.Color()
     for (let i = 0; i < uv.count; i++) {
-        const tile = Math.floor(uv.getX(i) * 4) + 4 * Math.floor(uv.getY(i) * 4)
+        // The Blender export flips V relative to the generated palette.
+        const v = core ? uv.getY(i) : 1 - uv.getY(i)
+        const tile = Math.floor(uv.getX(i) * 4) + 4 * Math.floor(v * 4)
         const k = 4 * tile
-        rgb.fromArray(coreData.albedo, k)
-            .multiplyScalar(1 / 255)
-            .convertSRGBToLinear()
-        color.setXYZ(i, rgb.r * shade.getX(i), rgb.g * shade.getY(i), rgb.b * shade.getZ(i))
-        surface.setXY(i, coreData.orm[k + 1]! / 255, coreData.orm[k + 2]! / 255)
+        if (color) {
+            rgb.fromArray(coreData.albedo, k)
+                .multiplyScalar(1 / 255)
+                .convertSRGBToLinear()
+            color.setXYZ(i, rgb.r * shade.getX(i), rgb.g * shade.getY(i), rgb.b * shade.getZ(i))
+        }
+        const cloth = tile === 8 || tile === 9
+        surface.setXYZW(i, coreData.orm[k + 1]! / 255, coreData.orm[k + 2]! / 255, cloth ? 1 : 0, 0)
     }
-    geometry.setAttribute('color', color)
+    if (color) geometry.setAttribute('color', color)
     geometry.setAttribute('guardSurface', surface)
 }
 
-export function animate(material: THREE.Material, poses: THREE.DataTexture, palette = false) {
-    material.customProgramCacheKey = () => (palette ? 'guard-palette' : 'guard-skinned')
+export function animate(material: THREE.Material, poses: THREE.DataTexture, rigid = false) {
+    if (poses.image.height > poseRows) throw new Error('Pose atlas exceeds packed row capacity')
+    const palette = rigid && material instanceof THREE.MeshStandardMaterial
+    material.customProgramCacheKey = () => (palette ? 'guard-palette' : rigid ? 'guard-rigid-depth' : 'guard-skinned')
     material.onBeforeCompile = (shader) => {
         shader.uniforms.guardBones = { value: poses }
         shader.uniforms.guardScale = { value: METER }
         shader.vertexShader =
+            (rigid ? '#define GUARD_RIGID\n' : '') +
             skinning +
             shader.vertexShader
-                .replace('void main() {', 'void main() { mat3x4 skinGuard = guardTransform();')
+                .replace('void main() {', `void main() { mat3x4 skinGuard = guardTransform(); ${bodyVariation}`)
                 .replace(
                     '#include <beginnormal_vertex>',
-                    'vec3 objectNormal = guardTurn() * (vec4(normal, 0.0) * skinGuard);',
+                    'vec3 objectNormal = guardTurn() * ((vec4(normal, 0.0) * skinGuard) / buildScale);',
                 )
                 .replace(
                     '#include <begin_vertex>',
-                    'vec3 transformed = guardRoot.xyz + guardScale * (guardTurn() * (vec4(position, 1.0) * skinGuard));',
+                    'vec3 transformed = guardRoot.xyz + guardScale * (guardTurn() * (buildScale * (vec4(position, 1.0) * skinGuard)));',
                 )
+        if (material instanceof THREE.MeshStandardMaterial) {
+            shader.vertexShader =
+                'attribute vec4 guardSurface;\n' +
+                wearVarying +
+                shader.vertexShader.replace('#include <color_vertex>', colourVariation)
+            shader.fragmentShader = wearVarying + shader.fragmentShader.replace('#include <color_fragment>', wearFragment)
+        }
         if (palette) {
             shader.vertexShader =
-                '#define GUARD_RIGID\nattribute vec2 guardSurface; varying vec2 vGuardSurface;\n' +
-                shader.vertexShader.replace('void main() {', 'void main() { vGuardSurface = guardSurface;')
+                'varying vec2 vGuardSurface;\n' +
+                shader.vertexShader.replace('void main() {', 'void main() { vGuardSurface = guardSurface.xy;')
             shader.fragmentShader =
                 'varying vec2 vGuardSurface;\n' +
                 shader.fragmentShader
@@ -153,7 +170,6 @@ export function createGuardCore() {
         throw new Error('Invalid guard poses')
     const poses = new THREE.DataTexture(data, bones * 3, rows, THREE.RGBAFormat, THREE.HalfFloatType)
     poses.needsUpdate = true
-    applyPalette(geometry)
     const material = new THREE.MeshStandardMaterial({ vertexColors: true })
     const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking })
     animate(material, poses, true)

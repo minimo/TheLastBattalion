@@ -1,0 +1,13 @@
+quality,view,visible,castersBefore,castersAfter,pixels,different
+low,melee-wide,1798,2186,2102,921600,0
+low,melee-close,657,1180,1058,921600,0
+low,melee-side,1312,1550,1483,921600,0
+low,melee-back,1337,1898,1766,921600,0
+standard,melee-wide,1798,2186,2056,1440000,0
+standard,melee-close,657,1180,1011,1440000,0
+standard,melee-side,1312,1550,1441,1440000,0
+standard,melee-back,1337,1898,1717,1440000,0
+high,melee-wide,1798,2186,2038,2822400,0
+high,melee-close,657,1180,993,2822400,0
+high,melee-side,1312,1550,1423,2822400,0
+high,melee-back,1337,1898,1692,2822400,0

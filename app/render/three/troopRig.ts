@@ -5,6 +5,8 @@ import type { Army, UnitType } from '../../types/game'
 // Rest coordinates in cm. +Z points towards the enemy. All five meshes and
 // the animation bake are built around these same landmarks.
 export const point = (x: number, y: number, z: number) => new T.Vector3(x, y, z)
+// Shared by the staff mesh and contact solver, in rest-space centimetres.
+export const staffTip = (hand: T.Vector3) => point(hand.x, 7, hand.z + 14)
 export const B = {
     chest: 0,
     head: 1,

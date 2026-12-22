@@ -4,27 +4,30 @@ import * as THREE from 'three'
  * Their visible cloth still animates every frame. Never defer the last
  * update after an army or arrow leaves the shadow map. */
 export function createShadowSchedule() {
-    const view = new THREE.Matrix4(), projection = new THREE.Matrix4(), target = new THREE.Vector3()
+    const view = new THREE.Matrix4(), projection = new THREE.Matrix4(), target = new THREE.Vector3(), light = new THREE.Vector3()
     let previousBattle: object | undefined, previousStatus = '', previousReveal = false
-    let lastTime = -Infinity, hadMovingCasters = false, previousCount = 0
+    let lastTime = -Infinity, previousCount = 0
     return {
         invalidate() { previousBattle = undefined },
         update(camera: THREE.Camera, sun: THREE.DirectionalLight, battle: object, status: string,
-            time: number, reveal: boolean, sitesChanged: boolean, casters: number, writes: number) {
+            time: number, reveal: boolean, sitesChanged: boolean, casters: number, shadowChanged: boolean) {
             const moved = previousBattle !== battle || !projection.equals(camera.projectionMatrix)
-                || !target.equals(sun.target.position)
+                || !target.equals(sun.target.position) || !light.equals(sun.position)
                 || view.elements.some((v, i) => Math.abs(v - camera.matrixWorld.elements[i]!) > 1e-8)
-            const dynamic = status !== 'paused' && (casters > 0 || status !== 'playing')
+            // Only actual caster changes invalidate a stationary army. Distant
+            // pennants keep their existing cadence while the simulation runs.
+            const dynamic = status !== 'paused' && status !== 'playing'
             const refresh = moved || sitesChanged || status !== previousStatus || previousReveal !== reveal
-                || dynamic || hadMovingCasters || casters !== previousCount || sun.shadow.needsUpdate
-                || (status === 'paused' ? writes > 0 : time - lastTime >= .05 || time < lastTime)
+                || dynamic || shadowChanged || casters !== previousCount || sun.shadow.needsUpdate
+                || (status !== 'paused' && (time - lastTime >= .05 || time < lastTime))
             sun.shadow.autoUpdate = refresh
             if (refresh) {
                 previousBattle = battle; previousStatus = status; previousReveal = reveal
-                previousCount = casters; hadMovingCasters = dynamic; lastTime = time
+                previousCount = casters; lastTime = time
                 if (moved) {
                     view.copy(camera.matrixWorld); projection.copy(camera.projectionMatrix)
                     target.copy(sun.target.position)
+                    light.copy(sun.position)
                 }
             }
             return moved

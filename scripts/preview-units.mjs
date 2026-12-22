@@ -16,8 +16,9 @@ const bundle = await build({
             import { createTroopRenderer } from './app/render/three/troopRenderer'
             import { createArmyVisibility } from './app/render/three/armyVisibility'
             import { loadGuard } from './app/render/three/guardModel'
+            import {strideLength} from './app/render/three/troopGait'
             import {rigs,types} from './app/render/three/troopRig'
-            window.studio={rigs,types,THREE,RoomEnvironment,createTroopRenderer,createArmyVisibility,loadGuard}
+            window.studio={rigs,types,strideLength,THREE,RoomEnvironment,createTroopRenderer,createArmyVisibility,loadGuard}
         `,
     },
     bundle: true,
@@ -64,7 +65,7 @@ try {
         light.position.set(-2, 5, 3)
         light.castShadow = true
         scene.add(light, new T.HemisphereLight(0xc8e5e4, 0x56634d, 2.2))
-        const { rigs, types } = window.studio
+        const { rigs, types, strideLength } = window.studio
         const group = new T.Group()
         const selector = new T.PerspectiveCamera(42, 1, 1, 5000)
         const view = { camera: selector, light, viewportHeight: 720, guardDetail: true }
@@ -77,10 +78,10 @@ try {
         const gallery = new T.Group()
         scene.add(gallery)
         const flat = () => 0
-        function draw(owner, type, level, heading, mode = 'idle', frame = 0) {
+        function draw(owner, type, level, heading, mode = 'idle', frame = 0, id = 1) {
             const rig = rigs[owner][type]
             const s = {
-                id: 1,
+                id,
                 type,
                 owner,
                 x: 0,
@@ -95,8 +96,13 @@ try {
                 vx: 0,
                 vy: 0,
             }
-            if (mode === 'attack') Object.assign(s, { state: 'fight', aim: 0.19, swing: frame })
-            if (mode === 'march') Object.assign(s, { moving: true, vy: 7, gait: frame * (rig.rider ? 12.4 : 4.96) })
+            if (mode === 'attack') {
+                Object.assign(s, { state: 'fight', aim: 0.19, attackTimer: frame < 0 ? -frame : 1, swing: Math.max(0, frame) })
+            }
+            if (mode === 'march' || mode === 'run') {
+                const run = mode === 'run'
+                Object.assign(s, { moving: true, vy: run ? 18 : 7, gait: frame * strideLength(rig.rider, run, rig.scale) })
+            }
             selector.position.set(0, rig.height / 2, ([28, 46, 88, 196, 610][level] * rig.height) / 7)
             visibility.prepare([s], flat, 0, () => rig.radius, view)
             army.select([s], visibility, view)
@@ -116,6 +122,118 @@ try {
             gallery.clear()
             const labels = owner && !mode ? [0, 1, 2, 3, 4].map((n) => 'LOD ' + n) : types.map((t) => t.toUpperCase())
             document.querySelector('header').innerHTML = labels.map((l) => '<span>' + l + '</span>').join('')
+            if (mode === 'variation' || mode === 'variation-lods') {
+                const compare = mode === 'variation-lods'
+                const ids = [1, 4, 10, 15, 16]
+                const labels = ids.map((id, i) => (compare ? 'LOD ' + i + ' · ID 15' : 'ID ' + id))
+                document.querySelector('header').innerHTML = labels.map((l) => '<span>' + l + '</span>').join('')
+                const rows = [
+                    ['cpu', 'scout'],
+                    ['player', 'scout'],
+                    ['cpu', 'infantry'],
+                    ['player', 'infantry'],
+                ]
+                const width = innerWidth / ids.length,
+                    height = (innerHeight - 60) / rows.length
+                renderer.setSize(innerWidth, innerHeight - 60)
+                renderer.setScissorTest(true)
+                for (const [row, [side, type]] of rows.entries()) {
+                    const rig = rigs[side][type]
+                    const half = rig.height * 0.59
+                    const camera = new T.OrthographicCamera(
+                        (-half * width) / height,
+                        (half * width) / height,
+                        half,
+                        -half,
+                        0.1,
+                        140,
+                    )
+                    camera.position.set(0, rig.height * 0.52, 80)
+                    for (const [i, id] of ids.entries()) {
+                        const mesh = draw(
+                            side,
+                            type,
+                            compare ? i : 0,
+                            rig.rider ? -0.92 : -0.38,
+                            'march',
+                            0.15,
+                            compare ? 15 : id,
+                        )
+                        renderer.setViewport(i * width, row * height, width, height)
+                        renderer.setScissor(i * width, row * height, width, height)
+                        renderer.render(scene, camera)
+                        gallery.remove(mesh)
+                        mesh.geometry.dispose()
+                    }
+                }
+                renderer.setScissorTest(false)
+                return
+            }
+            if (mode === 'mounts' || mode === 'mount-lods') {
+                const compare = mode === 'mount-lods'
+                const views = compare
+                    ? Array.from({ length: 5 }, (_, i) => 'LOD ' + i)
+                    : ['PROFILE', 'THREE QUARTER', 'HEAD & BRIDLE']
+                document.querySelector('header').innerHTML = views.map((l) => '<span>' + l + '</span>').join('')
+                const width = innerWidth / views.length,
+                    height = (innerHeight - 60) / 2
+                renderer.setSize(innerWidth, 2 * height)
+                renderer.setScissorTest(true)
+                for (const [row, side] of ['cpu', 'player'].entries()) {
+                    const rig = rigs[side].scout
+                    const scale = rig.scale * 4
+                    for (let i = 0; i < views.length; i++) {
+                        const detail = !compare && i === 2
+                        const heading = compare ? 1.32 : [1.57, -0.63, 0.65][i]
+                        const half = (detail ? 59 : 134) * scale
+                        const camera = new T.OrthographicCamera(
+                            (-half * width) / height,
+                            (half * width) / height,
+                            half,
+                            -half,
+                            0.1,
+                            140,
+                        )
+                        const mesh = draw(side, 'scout', compare ? i : 0, heading, compare ? 'march' : 'idle', 0.13)
+                        camera.position.set(
+                            detail ? Math.sin(heading) * (rig.wolf ? 108 : 95) * scale : 0,
+                            (detail ? (rig.wolf ? 151 : 170) : 121) * scale,
+                            80,
+                        )
+                        renderer.setViewport(i * width, row * height, width, height)
+                        renderer.setScissor(i * width, row * height, width, height)
+                        renderer.render(scene, camera)
+                        gallery.remove(mesh)
+                        mesh.geometry.dispose()
+                    }
+                }
+                renderer.setScissorTest(false)
+                return
+            }
+            if (mode === 'portrait') {
+                const size = innerWidth / types.length
+                renderer.setSize(innerWidth, size * 2)
+                renderer.setScissorTest(true)
+                const camera = new T.OrthographicCamera(-1.35, 1.35, 1.35, -1.35, 0.1, 140)
+                for (const row of [0, 1]) {
+                    types.forEach((type, i) => {
+                        const rig = rigs[owner][type]
+                        const mesh = draw(owner, type, 0, row ? -0.26 : 1.18)
+                        const scale = owner === 'cpu' ? rig.scale * 100 : 1
+                        camera.zoom = 1 / scale
+                        camera.updateProjectionMatrix()
+                        const center = owner === 'cpu' ? Math.sin(row ? -0.26 : 1.18) * 0.64 * scale : 0
+                        camera.position.set(center, rig.height - 1.14 * scale, 80)
+                        renderer.setViewport(i * size, row * size, size, size)
+                        renderer.setScissor(i * size, row * size, size, size)
+                        renderer.render(scene, camera)
+                        gallery.remove(mesh)
+                        mesh.geometry.dispose()
+                    })
+                }
+                renderer.setScissorTest(false)
+                return
+            }
             const rows = owner ? (mode ? 4 : 7) : 2
             const width = labels.length * 13,
                 height = rows * 13
@@ -130,7 +248,7 @@ try {
                         level ?? j,
                         angle,
                         mode,
-                        mode === 'march' ? i / 4 : [0, 0.42, 0.27, 0.1][i],
+                        mode === 'attack' ? (types[j] === 'archer' ? [0, 0.7, 0.35, 0.1] : [-0.12, 0.45, 0.315, 0.09])[i] : i / 4,
                     )
                     mesh.position.set((j - (labels.length - 1) * 0.5) * 13, height / 2 - 11.2 - 13 * i, 0)
                 })
@@ -140,9 +258,15 @@ try {
     const capture = async (name, config, w, h) => {
         await page.setViewportSize({ width: w, height: h + 60 })
         await page.evaluate((options) => window.renderLineup(options), config)
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))
         await page.screenshot({ path: output + '/' + name + '.png' })
         assert.deepEqual(errors, [])
     }
+    for (const mode of ['variation', 'variation-lods']) await capture(mode, { mode }, 2200, 1320)
+    await capture('mount-lods', { mode: 'mount-lods' }, 2000, 620)
+    await capture('mounts', { mode: 'mounts' }, 1980, 960)
+    await capture('human-portraits', { mode: 'portrait', owner: 'player' }, 2240, 640)
+    await capture('demon-portraits', { mode: 'portrait', owner: 'cpu' }, 2240, 640)
     for (const [name, angle, level] of [
         ['front', -0.42, 0],
         ['side', -1.36, 0],
@@ -152,7 +276,7 @@ try {
         await capture(name, { angle, level }, 2240, 640)
     for (const owner of ['player', 'cpu']) {
         await capture('lod-' + owner, { angle: -0.51, owner }, 1300, 1820)
-        for (const mode of ['attack', 'march'])
+        for (const mode of ['attack', 'march', 'run'])
             await capture(mode + '-' + owner, { angle: -1.18, owner, level: 1, mode }, 1750, 1000)
     }
 } finally {

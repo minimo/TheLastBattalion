@@ -9,7 +9,7 @@ import { createWaterMaterial } from './terrainSurface'
 import { createTerrainMeshes } from './terrainMesh'
 import { createScenery } from './scenery'
 import type { ModelKit } from './models'
-import { fortFootprint, fortGroundAt, gridToLocal, inForestClearing, localToWorld } from '../../game/fortLayout'
+import { createFortGroundSampler, fortFootprint, gridToLocal, inForestClearing, localToWorld } from '../../game/fortLayout'
 import { getTerrainTile, PLAYABLE_MAX, PLAYABLE_MIN } from '../../game/playableArea'
 import { CASTLE_DEPTH, CASTLE_WIDTH, castleCellAt, castleRadiusAt } from '../../game/castleLayout'
 import { mapTypeOf } from '../../game/mapType'
@@ -30,10 +30,7 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
     const camps = forts.filter(fort => fort.kind === 'camp'), castles = forts.filter(fort => fort.kind === 'castle')
     const foundations = camps.map(fort => fortFootprint(fort))
     // 砦の敷地（キャンプは平地、城は岩山）。戦場の内外で地形の高さを置き換えるので、砦が戦場の内側にあっても平らに建つ。
-    const shape = forts.length ? (x: number, y: number, h: number) => {
-        for (const fort of forts) h = fortGroundAt(fort, x, y, fort.groundHeight, h) ?? h
-        return h
-    } : undefined
+    const shape = forts.length ? createFortGroundSampler(forts) : undefined
     const inCastle = (x: number, y: number) => castles.some(fort => {
         const { lx, ly } = gridToLocal(fort, x / TILE_PX, y / TILE_PX)
         return castleRadiusAt(lx, ly) < 1.25

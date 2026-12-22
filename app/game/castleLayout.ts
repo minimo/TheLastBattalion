@@ -60,9 +60,17 @@ export function castlePoint(r: number, angle: number) {
     return { lx: CX + Math.cos(angle) * r * RX, ly: CY + Math.sin(angle) * r * RY }
 }
 
+const OUTLINE_THIRD = .035, OUTLINE_FIFTH = .025
 /** 岩山の輪郭（向きごとの正規化半径）。自然な島の形になるよう、楕円から少し出入りさせる。 */
 export function castleOutline(angle: number) {
-    return 1 + .035 * Math.sin(angle * 3 + .7) + .025 * Math.sin(angle * 5 + 2.1)
+    return 1 + OUTLINE_THIRD * Math.sin(angle * 3 + .7) + OUTLINE_FIFTH * Math.sin(angle * 5 + 2.1)
+}
+
+// 輪郭が最も張り出す場合でも、地形につなぐ斜面まで含む半径（ゲームのマス）。
+const outerRadius = 1 + OUTLINE_THIRD + OUTLINE_FIFTH + CASTLE_APRON / ((RX + RY) / 2 * 16)
+export const CASTLE_GROUND_RADII = {
+    x: Math.ceil(RX * outerRadius * CASTLE_SCALE),
+    y: Math.ceil(RY * outerRadius * CASTLE_SCALE),
 }
 
 /**

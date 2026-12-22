@@ -102,7 +102,7 @@ try {
         const poses = []
         const frame = async () => {
             await window.waitFrames(3)
-            poses.push(guard.geometry.attributes.guardPose.getX(0))
+            poses.push(guard.geometry.attributes.guardRoot.getW(0))
         }
         soldier.state = 'fight'
         soldier.moving = false

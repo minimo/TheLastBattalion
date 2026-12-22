@@ -1,5 +1,8 @@
 import * as T from 'three'
-import { B, point as v, sides, type TroopRig } from './troopRig'
+import { demonHead } from './demonHead'
+import { mountMesh } from './mountMesh'
+import { humanHead } from './humanHead'
+import { B, point as v, sides, staffTip, type TroopRig } from './troopRig'
 
 // Albedo in sRGB, roughness and metalness. Trim and cloth keep their
 // faction colours even on the smallest silhouette.
@@ -36,7 +39,7 @@ const finishes = {
     mane: [0x2e2529, 0.91, 0],
     padded: [0x524139, 0.8, 0],
 } as const
-type Finish = keyof typeof finishes
+export type Finish = keyof typeof finishes
 const rgb = Object.fromEntries(Object.entries(finishes).map(([key, [hex]]) => [key, new T.Color(hex)])) as Record<
     Finish,
     T.Color
@@ -76,9 +79,18 @@ const tiles: Record<Finish, number> = {
     padded: 8,
 }
 type P = T.Vector3
-type Ring = [number, number, number, number, number] // centre, width and depth radii
+export type Ring = [number, number, number, number, number] // centre, width and depth radii
 
-export function buildTroop(r: TroopRig) {
+export type MeshSurface = {
+    patch: (rows: P[][], color: Finish, shade?: number[], closed?: boolean) => void
+    face: (points: P[], color: Finish, other?: boolean) => void
+    rod: (a: P, b: P, ra: number, rb: number, color: Finish, count?: number, caps?: boolean) => void
+}
+
+// The preview/export tools request all five levels. In battle a buffer only
+// needs the levels sharing its material, plus the last range for shadows.
+export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3, 4]) {
+    const textured = levels.some((lod) => lod < 2)
     const texcoords: number[] = [],
         positions: number[] = [],
         normals: number[] = [],
@@ -95,7 +107,7 @@ export function buildTroop(r: TroopRig) {
         near = false,
         field = false,
         tiny = false
-    const { human, orc, goblin, rider, wolf, bow, pike, pack, wide: w, rise, lean, shoulderY: sy } = r
+    const { human, orc, rider, bow, pike, pack, wide: w, rise, lean, shoulderY: sy } = r
     const team = human ? 'blue' : 'red',
         dark = human ? 'navy' : 'wine',
         metal = human ? 'steel' : 'iron',
@@ -107,15 +119,20 @@ export function buildTroop(r: TroopRig) {
         front = v(0, 0, 1)
     function vertex(p: P, normal: P, finish: Finish, ao = 1) {
         const i = positions.length / 3
-        const tile = tiles[finish]
-        // Rest-space projection keeps grain attached to the moving equipment.
-        const u = 0.5 + 0.44 * Math.sin(0.021 * p.x + 0.013 * p.z),
-            t = 0.5 + 0.44 * Math.sin(0.021 * p.y - 0.009 * p.z)
-        texcoords.push(Math.round((65535 * ((tile % 4) + u)) / 4), Math.round((65535 * (3 - Math.floor(tile / 4) + t)) / 4))
+        if (textured) {
+            const tile = tiles[finish]
+            // Rest-space projection keeps grain attached to the moving equipment.
+            const u = 0.5 + 0.44 * Math.sin(0.021 * p.x + 0.013 * p.z),
+                t = 0.5 + 0.44 * Math.sin(0.021 * p.y - 0.009 * p.z)
+            texcoords.push(
+                Math.round((65535 * ((tile % 4) + u)) / 4),
+                Math.round((65535 * (3 - Math.floor(tile / 4) + t)) / 4),
+            )
+        }
         positions.push(p.x * r.scale, p.y * r.scale, p.z * r.scale)
         normal.normalize()
         normals.push(normal.x, normal.y, normal.z)
-        joints.push(bone, 0, 0)
+        joints.push(bone)
         // Soft cavity shade in bind space, primarily under the chin, belt,
         // shoulder plates and saddle. Keep the same values through LOD changes.
         const y = p.y - rise
@@ -129,7 +146,10 @@ export function buildTroop(r: TroopRig) {
         const c = rgb[finish],
             [, rough, metalness] = finishes[finish]
         colors.push(Math.round(c.r * ao * 65535), Math.round(c.g * ao * 65535), Math.round(c.b * ao * 65535))
-        surface.push(Math.round(255 * rough), Math.round(255 * metalness))
+        // The enamel and heraldry stay fixed. Vary dyed cloth and animal hair only.
+        const cloth = finish === 'red' || finish === 'blue'
+        const coat = finish === 'bay' || finish === 'fur' || finish === 'mane' || finish === 'ash'
+        surface.push(Math.round(255 * rough), Math.round(255 * metalness), cloth ? 255 : 0, coat ? 255 : 0)
         return i
     }
     function face(points: P[], color: Finish, other = false) {
@@ -145,6 +165,7 @@ export function buildTroop(r: TroopRig) {
             const [cx, cy, cz, a, b] = rows[j]!,
                 lo = rows[Math.max(0, j - 1)]!,
                 hi = rows[Math.min(rows.length - 1, j + 1)]!
+
             const length = Math.max(0.001, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]))
             const ids: number[] = [],
                 ring: P[] = []
@@ -157,6 +178,16 @@ export function buildTroop(r: TroopRig) {
                     .addScaledVector(z, b * q)
                 const tilt = ((lo[3] - hi[3]) * u * u + (lo[4] - hi[4]) * q * q) / length
                 const normal = x.clone().multiplyScalar(u).addScaledVector(z, q).addScaledVector(y, tilt)
+                // Taper and centre offsets both affect the normal of a bent
+                // elliptical section. Rods still use the circular shortcut.
+                if (y === up) {
+                    normal.set(u / a, 0, q / b)
+                    normal.y =
+                        -(
+                            normal.x * (hi[0] - lo[0] + (hi[3] - lo[3]) * u) +
+                            normal.z * (hi[2] - lo[2] + (hi[4] - lo[4]) * q)
+                        ) / Math.max(0.001, hi[1] - lo[1])
+                }
                 ring.push(p)
                 ids.push(vertex(p, normal, color, 0.89 + (0.09 * j) / (rows.length - 1)))
             }
@@ -229,380 +260,540 @@ export function buildTroop(r: TroopRig) {
             false,
         )
     }
-    function studs(y: number, z: number, width: number, c: Finish) {
-        if (fine)
-            for (const s of sides)
-                for (let i = 1; i <= 3; i++) oval(v((s * i * width) / 3, y, z - i * i * 0.47), 0.72, 0.72, 0.75, c, 4)
+    // Closed profile rows duplicate their first point at the seam. Wrap the
+    // tangents there so left and right normals agree on a curved surface.
+    function patch(rows: P[][], color: Finish, shade?: number[], closed = false) {
+        const grid = rows.map((row, j) =>
+            row.map((point, i) => {
+                const prev = closed && i === 0 ? row.length - 2 : Math.max(0, i - 1)
+                const next = closed && i === row.length - 1 ? 1 : Math.min(i + 1, row.length - 1)
+                const horizontal = row[next]!.clone().sub(row[prev]!)
+                const vertical = rows[Math.min(j + 1, rows.length - 1)]![i]!.clone().sub(rows[Math.max(j - 1, 0)]![i]!)
+                return vertex(point, horizontal.cross(vertical), color, shade?.[j])
+            }),
+        )
+        for (let j = 1; j < grid.length; j++) {
+            const low = grid[j - 1]!,
+                high = grid[j]!
+            for (let i = 1; i < high.length; i++)
+                index.push(low[i - 1]!, low[i]!, high[i]!, low[i - 1]!, high[i]!, high[i - 1]!)
+        }
     }
     function head() {
         bone = B.head
-        const y = rise,
-            z = lean + 5,
-            visor = human && heavy,
-            hood = bow || pack || r.type === 'scout'
-        const a = human ? 11 : goblin ? 14 : 15
-        const crown = hood ? dark : metal
-        if (!human && !field)
-            for (const side of sides) {
-                if (goblin)
-                    face(
-                        [v(9 * side, y + 148, z + 5), v(30 * side, y + 169, z - 3), v(11 * side, y + 161, z + 6)],
-                        skin,
-                        true,
-                    )
-                else if (heavy || !hood)
-                    face(
-                        [v(10 * side, y + 156, z + 5), v(24 * side, y + 177, z), v(11 * side, y + 166, z + 5)],
-                        'horn',
-                        true,
-                    )
-                if (orc)
-                    face(
-                        [v(side * 4, y + 142, z + 20), v(side * 10, y + 154, z + 19), v(side * 9, y + 143, z + 19)],
-                        'horn',
-                        true,
-                    )
-            }
-        if (tiny) {
-            loft(
-                [
-                    [0, y + 144, z, a, 14],
-                    [0, y + 164, z, a * 1.25, 17],
-                    [0, y + 175, z - 2, a * 0.6, 8],
-                ],
-                crown,
-                3,
-            )
-            if (!human) face([v(-a, y + 145, z + 11), v(a, y + 145, z + 11), v(0, y + 164, z + 19)], skin)
-            return
-        }
-        loft(
-            [
-                [0, y + 144, z - 2, a + 2, 14],
-                [0, y + 158, z - 2, a + 2, 16],
-                [0, y + 169, z - 3, a, 14],
-                [0, y + 175, z - 4, hood ? 6 : 4, 5],
-            ],
-            crown,
-            n,
-        )
-        if (visor) {
-            loft(
-                [
-                    [0, y + 145, z + 2, 9, 12],
-                    [0, y + 154, z + 3, 12, 16],
-                    [0, y + 160, z + 2, 12, 16],
-                ],
-                'iron',
-                n,
-            )
-            ring(y + 156, z + 3, 12.6, 16.7, 3.4, 'shadow')
-            if (field) {
-                ring(y + 159.4, z, 13.7, 20, 1.6, 'bronze')
-                for (const s of sides)
-                    for (let i = 1; i <= (near ? 4 : 2); i++) {
-                        const x = i * s * 2
-                        strap(
-                            v(x, y + 149, z + 18 - 0.055 * x * x),
-                            v(x, y + 153.7, z + 19.9 - 0.055 * x * x),
-                            0.53,
-                            'shadow',
-                        )
-                    }
-                strap(v(0, y + 154, z + 20), v(0, y + 166, z + 17), 1.2, 'light')
-            }
-        } else {
-            const jaw = human ? 7 : orc ? 13 : 9
-            loft(
-                [
-                    [0, y + 141, z + 8, jaw * 0.7, 6],
-                    [0, y + 147, z + 8, jaw, 11],
-                    [0, y + 158, z + 7, a * 0.87, 10],
-                    [0, y + 164, z + 5, a * 0.72, 8],
-                ],
-                skin,
-                n,
-            )
-            if (field) {
-                const snout = z + (human ? 21 : 24)
-                face([v(-3, y + 151, z + 16), v(0, y + 151, snout), v(0, y + 159, z + 17)], skin)
-                face([v(0, y + 151, snout), v(3, y + 151, z + 16), v(0, y + 159, z + 17)], skin)
-                if (human && bow)
-                    loft(
-                        [
-                            [0, y + 136, z + 5, 12, 14],
-                            [0, y + 144, z + 9, 11, 13],
-                            [0, y + 152, z + 9, 10, 11],
-                        ],
-                        'navy',
-                        n,
-                    )
-                else if (human)
-                    loft(
-                        [
-                            [0, y + 140, z + 9, 4, 5],
-                            [0, y + 145, z + 10, 7.6, 10.2],
-                            [0, y + 148, z + 10, 8, 9.4],
-                        ],
-                        'mane',
-                        limb,
-                    )
-                else {
-                    loft(
-                        [
-                            [0, y + 140, z + 10, jaw * 0.8, 9],
-                            [0, y + 146, z + 11, jaw, 11],
-                            [0, y + 150, z + 11, jaw * 0.9, 9],
-                        ],
-                        skin,
-                        n,
-                    )
-                    strap(v(-6, y + 147, z + 21), v(6, y + 147, z + 21), 0.74, 'shadow')
-                }
-            }
-            for (const s of sides) {
-                if (!human) {
-                    const tip = v(s * (goblin ? 31 : 22), y + (goblin ? 169 : 161), z - 2)
-                    rod(v(s * 10, y + 155, z + 3), tip, 5, 0.36, skin, limb)
-                    rod(
-                        v(s * 7, y + 143, z + 19),
-                        v(s * 8, y + (orc ? 156 : 151), z + 23),
-                        orc ? 2.6 : 1.8,
-                        0.24,
-                        'horn',
-                        limb,
-                    )
-                }
-                if (field) {
-                    const x = s * (human ? 4.2 : 6.1)
-                    strap(v(x - s * 2.5, y + 155, z + 17), v(x + s * 2.8, y + 155.7, z + 15), 1.2, 'shadow')
-                    rod(v(s * 1, y + 156.6, z + 17), v(s * (a * 0.73), y + 159, z + 14), 1.6, 2.1, skin, limb)
-                    if (near) {
-                        oval(v(x, y + 155.3, z + 16.9), 1.15, 0.49, 0.57, human ? 'linen' : 'eye', 5)
-                        if (fine) oval(v(x, y + 155.3, z + 17.35), 0.4, 0.43, 0.3, 'shadow', 4)
-                        rod(
-                            v(x * 0.7, y + 157, z + 17.6),
-                            v(x * 1.72, y + 158.1, z + 15),
-                            0.85,
-                            0.47,
-                            human ? 'mane' : 'shadow',
-                            4,
-                        )
-                        if (human && !bow) rod(v(s * 0.2, y + 149, z + 19), v(s * 6, y + 147, z + 17), 1.1, 0.85, 'mane', 5)
-                    }
-                }
-            }
-            if (hood && field) {
-                for (const s of sides) rod(v(s * 10, y + 146, z + 9), v(s * 10.5, y + 162, z + 9), 3, 2.5, team, limb)
-                strap(v(-12, y + 161, z + 14), v(12, y + 161, z + 14), 2, team)
-            }
-        }
-        if (!hood && field) {
-            ring(y + 161, z - 1, a + 3.2, 18.2, 1.9, trim)
-            if (human && rider) rod(v(0, y + 174, z), v(0, y + 172, z - 28), 6, 1.5, team)
-            if (orc)
-                for (const s of sides) {
-                    rod(v(s * 12, y + 160, z), v(s * 22, y + 168, z - 3), 5, 3, 'horn')
-                    rod(v(s * 22, y + 168, z - 3), v(s * 23, y + 178, z + 5), 3, 0.2, 'horn')
-                }
-            if (near) studs(y + 162, z + 17, 10, 'brass')
-        }
+        const headSurface = { patch, face, rod }
+        if (human) humanHead(r, level, headSurface)
+        else demonHead(r, level, headSurface)
     }
-    function body() {
+    function humanBody() {
         bone = B.chest
         const y = rise
+        const hem = y + (rider ? 79 : 66)
+        const shell: Ring[] = [
+            [0, tiny ? hem : y + 94, 0, 21 * w, 16],
+            [0, sy - 11, lean, 25 * w, 18.5],
+            [0, sy + 8, lean + 1, 13, 12],
+        ]
+        if (field) shell.splice(1, 0, [0, y + 104, 2, 18.5 * w, 14.5])
+        if (near) shell.splice(2, 0, [0, y + 113, lean - 1, 22 * w, 17.7])
+        if (field) shell.splice(shell.length - 1, 0, [0, sy, lean, 22 * w, 15])
+        loft(shell, uniform, n, false)
         if (!tiny) {
             loft(
                 [
-                    [0, y + (rider ? 81 : 67), -1, 23 * w, 17],
-                    [0, y + 94, 0, 19 * w, 14],
-                    [0, y + 104, 1, 18 * w, 14],
+                    [0, hem, -1, 23 * w, 16],
+                    [0, y + 96, 0, 19 * w, 15],
                 ],
-                dark,
+                'navy',
                 n,
+                false,
             )
-            if (field) {
-                for (const s of sides) {
-                    const x = s * 8 * w
-                    face(
-                        [
-                            v(x - 7 * w, y + 69, 16),
-                            v(x + 7 * w, y + 69, 16),
-                            v(x + 6 * w, y + 95, 14),
-                            v(x - 6 * w, y + 95, 14),
-                        ],
-                        team,
-                    )
-                }
-                ring(y + 92, 1, 20.5 * w, 16, 6, 'boot')
-                block(v(0, y + 95, 17), 4, 3, 1, 'bronze')
-                if (near) {
-                    block(v(0, y + 95, 18), 2.7, 1.9, 1, 'leather')
-                    for (const s of sides) {
-                        block(v(s * 16 * w, y + 90, 11), 5, 6, 4, 'leather')
-                        block(v(s * 16 * w, y + 93, 15), 5, 2, 0.9, 'hide')
-                        oval(v(s * 16 * w, y + 92, 16), 0.8, 0.8, 0.8, 'brass', 4)
-                    }
+            // Draped split skirt. Mounts keep the cloth above the saddle.
+            for (const s of sides) {
+                const low = v(s * 2, hem - 2 + s, 17),
+                    high = v(s * 0.5, y + 94, 15.3)
+                for (const j of near ? [1, 2, 3] : [3]) {
+                    const t = j / 3
+                    const next = v(s * (2 + 17 * t) * w, hem - 2 + 4 * t + s, 17 - 6 * t * t + (j === 1 ? 2 : 0))
+                    const upper = v(s * (0.5 + 15 * t) * w, y + 94, 15.3 - 5 * t * t)
+                    const panel = [low.clone(), next, upper, high.clone()]
+                    face(s < 0 ? panel.reverse() : panel, j === 2 ? 'navy' : 'blue')
+                    if (near) strap(low.clone().add(v(0, 1, 0.3)), next.clone().add(v(0, 1, 0.3)), 0.55, 'linen')
+                    low.copy(next)
+                    high.copy(upper)
                 }
             }
-        }
-        if (!field) {
-            face([v(-15 * w, y + 68, 16), v(15 * w, y + 68, 16), v(16 * w, y + 99, 17), v(-16 * w, y + 99, 17)], team)
-        }
-        const chest: Ring[] = [
-            [0, y + (tiny ? 70 : 96), 0, 21 * w, 16],
-            [0, sy - 9, lean, 26 * w, 20],
-            [0, sy + 10, lean + 2, 12 * w, 13],
-        ]
-        if (field) chest.splice(1, 0, [0, y + 109, lean * 0.56, 19 * w, 15], [0, sy - 15, lean, 24 * w, 19])
-        if (near) chest.splice(chest.length - 1, 0, [0, sy + 1, lean + 1, 23 * w, 16])
-        loft(chest, uniform, n)
-        if (near) {
-            // Overlapping fauld lames, quilted skirt and asymmetric buckles.
-            for (const s of sides)
-                for (let j = 0; j < 3; j++) {
-                    const x = s * (14 + j) * w,
-                        k = y + 87 - j * 5
-                    face(
-                        [v(x - 6 * w, k - 5, 15), v(x + 6 * w, k - 4, 15), v(x + 5 * w, k + 1, 14), v(x - 5 * w, k, 14)],
-                        heavy ? (j % 2 ? 'iron' : metal) : dark,
-                    )
-                }
-            if (!heavy)
-                for (const s of sides) {
-                    strap(v(s * 5, y + 99, 16), v(s * 6, y + 116, lean + 20), 0.62, 'hide')
-                    rod(v(s * 15, sy - 3, lean + 15), v(s * 20, sy - 6, lean + 12), 3, 2, 'bronze', 5, true)
-                }
-        }
-        if (!tiny) {
-            ring(sy + 3, lean + 2, 16 * w, 17, 7, heavy ? 'mail' : team)
+            ring(y + 92, 0, 21 * w, 16.7, 6, 'boot')
             if (field) {
-                ring(sy + 9, lean + 3, 15.4 * w, 16, 2, heavy ? trim : dark)
-                if (heavy) {
-                    for (let i = 0; i < (near ? 3 : 1); i++) {
-                        const k = i * 4.5
+                if (near) block(v(0, y + 95, 16.6), 3.8, 2.8, 0.85, 'bronze')
+                else strap(v(-3.8, y + 95, 17), v(3.8, y + 95, 17), 2.8, 'bronze')
+                if (near) {
+                    block(v(0, y + 95, 17.4), 2.7, 1.65, 0.4, 'leather')
+                    for (const s of sides) {
+                        const x = 14 * s * w
                         loft(
                             [
-                                [0, y + 98 + k, 3 + i, 20 * w + i, 15.6 + i],
-                                [0, y + 103 + k, 4 + i, 21 * w + i, 16.4 + i],
+                                [x, y + 83, 12, 4.3, 3.1],
+                                [x, y + 85, 12, 6, 4.1],
+                                [x, y + 94, 11, 5.6, 3.8],
                             ],
-                            i % 2 ? 'iron' : metal,
-                            n,
+                            'leather',
+                            6,
+                        )
+                        loft(
+                            [
+                                [x, y + 90, 12, 5.9, 4.6],
+                                [x, y + 95, 11, 5.8, 4.1],
+                            ],
+                            'hide',
+                            6,
                             false,
                         )
+                        if (fine) rod(v(x, y + 90, 16), v(x, y + 90, 17), 1, 0.8, 'brass', 5, true)
                     }
-                    ring(sy - 6, lean, 26 * w, 20, 1.7, trim)
-                    studs(sy - 4, lean + 20, 14, trim)
-                }
-                strap(v(-16 * w, sy + 1, lean + 17), v(3, y + 114, lean + 21), 3.2, 'leather')
-                strap(v(3, y + 114, lean + 21), v(16 * w, y + 98, 11), 3.2, 'leather')
-                if (near) {
-                    strap(v(-7 * w, sy - 7, lean + 20), v(-3 * w, sy - 11, lean + 21), 3.7, 'bronze')
-                    if (!heavy)
-                        for (let i = 0; i < 4; i++) ring(y + 100 + i * 4, 3 + i, 20 * w + i, 15.6 + i, 0.79, 'padded')
                 }
             }
-        }
-        if (!pack) {
-            const end = y + (rider ? 68 : 47)
-            const cape: Ring[] = [
-                [0, end, -27, 27 * w, 5],
-                [0, y + 102, -18, 22 * w, 5],
-                [0, sy + 4, lean - 11, 22 * w, 6],
-            ]
-            if (tiny) {
-                face(
-                    [v(-27 * w, end, -27), v(27 * w, end, -27), v(20 * w, sy + 5, lean - 10), v(-20 * w, sy + 5, lean - 10)],
-                    team,
-                    true,
+            // Gorget / folded cowl follows the slope of the shoulders.
+            loft(
+                [
+                    [0, sy - 4, lean, 20 * w, 17.5],
+                    [0, sy + 9, lean + 1, 13, 12.8],
+                ],
+                heavy ? 'iron' : 'blue',
+                n,
+                false,
+            )
+            if (field) {
+                loft(
+                    [
+                        [0, sy + 1, lean, 17.7 * w, 16],
+                        [0, sy + 4, lean + 1, 16 * w, 14.7],
+                    ],
+                    heavy ? 'bronze' : 'navy',
+                    n,
+                    false,
                 )
-            } else {
-                loft(cape, team, n, false)
-                if (field) ring(end, -27, 27.5 * w, 5.5, 2.2, human ? 'ivory' : 'rust')
-                if (near)
-                    for (const s of sides) {
-                        rod(v(s * 17 * w, sy, lean - 12), v(s * 23 * w, end, -29), 3.2, 4, dark, 5)
-                        rod(v(s * 6 * w, sy, lean - 15), v(s * 10 * w, end, -31), 3, 3.5, team, 5)
+                for (const s of sides) {
+                    const edge = v(s * 17 * w, sy - 1, lean + 11)
+                    const throat = v(0, sy - 9, lean + 19.8)
+                    const seam = v(s * 9 * w, sy - 5, lean + 17.8)
+                    const border = heavy ? 'brass' : 'navy'
+                    strap(edge, seam, 1.1, border)
+                    strap(seam, throat, 1.1, border)
+                    if (near) {
+                        rod(edge, edge.clone().add(v(0, 0, 2)), 2.35, 2, 'bronze', fine ? 8 : 5, true)
+                        for (let i = 0; i < 3; i++) {
+                            const yy = y + 98 + i * 4
+                            strap(
+                                v(s * (18 + i) * w, yy + 3, 10 + i),
+                                v(0, yy, 18 + 1.4 * i),
+                                heavy ? 1.35 : 0.55,
+                                heavy ? 'iron' : 'padded',
+                            )
+                        }
                     }
+                }
+                if (!heavy || rider) {
+                    const points = [
+                        v(-17 * w, sy, lean + 14),
+                        v(-6, sy - 11, lean + 20),
+                        v(6, sy - 23, lean + 18.7),
+                        v(16 * w, y + 97, 11),
+                    ]
+                    for (let i = 1; i < points.length; i++) strap(points[i - 1]!, points[i]!, 2.5, 'leather')
+                    if (near) {
+                        strap(v(-8, sy - 9, lean + 20.3), v(-4, sy - 13, lean + 20.4), 3, 'bronze')
+                        strap(v(-7, sy - 10, lean + 20.6), v(-5, sy - 12, lean + 20.7), 2.1, 'boot')
+                    }
+                }
             }
+        } else face([v(-18 * w, hem, 14), v(18 * w, hem, 14), v(16 * w, y + 96, 16), v(-16 * w, y + 96, 16)], 'blue')
+        if (pack) return
+        const end = y + (rider ? 68 : 47)
+        const count = [12, 8, 4, 2, 1][level]!
+        const at = (i: number, t: number) => {
+            const u = (2 * i) / count - 1
+            return v(
+                u * (26 - 7 * t) * w + 2 * (1 - t),
+                end + t * (sy + 4 - end) + (1 - t) * (4 * u * u + 1.5 * u),
+                -29 + t * (lean + 16) + u * u * 5 + (i % 2 ? 3 : -1) * (1 - 0.6 * t),
+            )
+        }
+        for (let i = 0; i < count; i++) {
+            const strip = (a: number, b: number, c: Finish) =>
+                face([at(i, a), at(i + 1, a), at(i + 1, b), at(i, b)], c, true)
+            const band = field ? 0.028 : 0
+            if (band) strip(0, band, 'ivory')
+            strip(band, 1, i % 4 === 1 ? 'navy' : 'blue')
         }
     }
+    function demonBody() {
+        bone = B.chest
+        const y = rise,
+            hem = y + (rider ? 79 : 65)
+        const girth = orc ? 32 : 21
+        // A forward-sloping rib cage tapers into a smaller waist. Carry the
+        // neck up inside the head skirt to cover the turn of the neck.
+        const chest: Ring[] = [
+            [0, tiny ? hem : y + 91, 0, 21 * w, 16],
+            [0, sy - 8, lean, girth, orc ? 21 : 16],
+            [0, sy + 14, lean + 1, orc ? 16 : 12, 14],
+        ]
+        if (field) chest.splice(1, 0, [0, y + 105, lean * 0.46, 19 * w, 15])
+        if (near) chest.splice(2, 0, [0, sy - 15, lean - 1, girth * 0.89, orc ? 19 : 15])
+        if (field) chest.splice(chest.length - 1, 0, [0, sy + 1, lean, girth * 0.9, orc ? 18 : 14])
+        loft(chest, uniform, n, false)
+        if (!tiny) {
+            loft(
+                [
+                    [0, hem, -2, 24 * w, 18],
+                    [0, y + 96, 0, 20 * w, 15],
+                ],
+                'wine',
+                n,
+                false,
+            )
+            ring(y + 91, 0, 21.5 * w, 17, 7, 'boot')
+            loft(
+                [
+                    [0, sy - 3, lean + 2, orc ? 24 : 18, 17.5],
+                    [0, sy + 13, lean + 2, orc ? 17 : 13, 14],
+                ],
+                heavy ? 'mail' : 'wine',
+                n,
+                false,
+            )
+            if (field) {
+                // Riveted throat guard over the mail, or a wrapped scarf.
+                loft(
+                    [
+                        [0, sy + 2, lean + 2, orc ? 22.6 : 17.2, 17.1],
+                        [0, sy + 5, lean + 2, orc ? 21.3 : 16.1, 16.5],
+                    ],
+                    heavy ? 'rust' : 'red',
+                    n,
+                    false,
+                )
+                const bibDepth = lean + (orc ? 22 : 17)
+                for (const s of sides) {
+                    const corner = v(s * girth * 0.69, sy, lean + (orc ? 13.9 : 11.3))
+                    const mid = v(s * girth * 0.38, sy - 6, bibDepth - 1.6)
+                    const heart = v(0, sy - 11, bibDepth)
+                    const binding = heavy ? 'rust' : 'leather'
+                    strap(corner, mid, 1.65, binding)
+                    strap(mid, heart, 1.65, binding)
+                    if (near) {
+                        rod(corner, corner.clone().add(v(0, 0, 2)), 2.8, 2.3, 'bronze', 6, true)
+                        const x = s * 16 * w
+                        loft(
+                            [
+                                [x, y + 82, 11, 4.2, 3.6],
+                                [x, y + 87, 12, 5.8, 4.6],
+                                [x, y + 94, 10, 5.2, 4],
+                            ],
+                            'leather',
+                            6,
+                        )
+                        strap(v(x - 5, y + 91, 16), v(x + 5, y + 90, 16), 1.85, 'hide')
+                        if (fine) rod(v(x, y + 90, 15), v(x, y + 90, 17), 1.2, 1, 'bronze', 5, true)
+                        for (let i = 0; i < 3; i++) {
+                            const h = y + 99 + i * 4
+                            const root = v(0, h, 20 + i * 2.3)
+                            const edge = v(s * (18 + i) * w, h + 4, 12 + i * 2)
+                            const m = v(s * 10 * w, h + 1, 18 + i * 2.4)
+                            strap(root, m, heavy ? 1.7 : 0.6, heavy ? 'mail' : 'hide')
+                            strap(m, edge, heavy ? 1.7 : 0.6, heavy ? 'mail' : 'hide')
+                        }
+                    }
+                }
+                const a = v(-girth * 0.61, sy + 1, lean + 15),
+                    b = v(-girth * 0.23, sy - 7, bibDepth + 0.6),
+                    c = v(girth * 0.29, sy - 18, bibDepth - 1),
+                    d = v(15 * w, y + 96, 14)
+                strap(a, b, 2.9, 'leather')
+                strap(b, c, 2.9, 'leather')
+                strap(c, d, 2.9, 'leather')
+                if (fine && orc) {
+                    const plate = (h: number, spread: number, depth: number) => [
+                        v(-spread, h + 2, depth - 4),
+                        v(0, h, depth),
+                        v(spread, h + 2, depth - 4),
+                    ]
+                    patch(
+                        [plate(y + 98, 17, 19), plate(y + 106, 20, 24), plate(y + 111, 21, 27)],
+                        heavy ? 'iron' : 'leather',
+                        [0.62, 0.86, 1],
+                    )
+                }
+                if (near) {
+                    strap(b.clone().add(v(-2, 1.4, 0.6)), b.clone().add(v(2, -1.4, 0.6)), 3.6, 'bronze')
+                    strap(b.clone().add(v(-1, 0.7, 1.1)), b.clone().add(v(1, -0.7, 1.1)), 2.4, 'boot')
+                }
+                strap(v(-4, y + 94, 17.5), v(4, y + 94, 17.5), 2.7, 'bronze')
+            }
+        }
+        // Offset split hem, with overlapping iron tassets on the heavy troops.
+        if (tiny) face([v(-16 * w, hem, 15), v(16 * w, hem, 15), v(15 * w, y + 93, 16), v(-15 * w, y + 93, 16)], 'red')
+        else
+            for (const s of sides) {
+                const edge = v(18 * s * w, hem + 4, 11)
+                const tip = v(3 * s, hem - 4 + s, 18)
+                const waist = v(s * 1.2, y + 92, 16)
+                const side = v(14 * s * w, y + 92, 12)
+                const panel = [tip, edge, side, waist]
+                face(s > 0 ? panel : panel.reverse(), 'red')
+                if (near) {
+                    strap(tip.clone().add(v(0, 1, 0.7)), edge.clone().add(v(0, 1, 0.7)), 0.9, 'rust')
+                    if (heavy)
+                        for (let i = 0; i < 3; i++) {
+                            const x = (13 + i) * s * w,
+                                h = y + 87 - i * 5
+                            face(
+                                [v(x - 6, h - 5, 16), v(x + 6, h - 4, 16), v(x + 5, h + 1, 15), v(x - 5, h, 15)],
+                                i === 1 ? 'mail' : 'iron',
+                            )
+                        }
+                }
+            }
+        if (pack) return
+        const count = [10, 7, 4, 2, 1][level]!
+        const hemPoint = (i: number) => {
+            const u = (2 * i) / count - 1
+            return v(u * 27 * w + 3, y + (rider ? 68 : 46) + (i % 2 ? 4 : 0) + 5 * u * u, -29 + (i % 2 ? 3 : -1) + 4 * u * u)
+        }
+        const shoulder = (i: number) => v(((2 * i) / count - 1) * 21 * w, sy + 4, lean - 12)
+        for (let i = 0; i < count; i++) {
+            const a = hemPoint(i),
+                b = hemPoint(i + 1)
+            face([a, b, shoulder(i + 1), shoulder(i)], i % 3 === 1 ? 'wine' : 'red', true)
+            if (near)
+                face(
+                    [
+                        a,
+                        b,
+                        a
+                            .clone()
+                            .lerp(b, 0.42)
+                            .add(v(0, -5, 0)),
+                    ],
+                    'rust',
+                    true,
+                )
+        }
+    }
+    // Landmarks and joints are shared. Change cross sections in rest space,
+    // leaving the ankle, sole and grip positions on the baked skeleton.
+    const buildWidth = human ? 1 : orc ? 1.19 : 0.86
     function legs() {
         r.legs.forEach(({ hip, knee, ankle }, i) => {
             bone = B.hip + i * 3
-            rod(hip, knee.clone().lerp(hip, -0.09), 11 * w, 7.6 * w, heavy ? metal : 'padded')
+            const thigh = heavy ? metal : 'padded'
+            rod(hip, knee.clone().lerp(hip, -0.1), 11 * buildWidth, 7.2 * buildWidth, thigh)
             if (near) {
-                rod(
-                    hip.clone().lerp(knee, 0.46),
-                    hip.clone().lerp(knee, 0.8),
-                    10 * w,
-                    9 * w,
-                    heavy ? 'iron' : 'leather',
-                    limb,
-                    true,
-                )
                 const { x, y, z } = knee
-                loft(
-                    [
-                        [x, y - 6, z, 6.5 * w, 7],
-                        [x, y, z + 2, 9 * w, 10],
-                        [x, y + 5, z + 1, 8.3 * w, 9.5],
-                        [x, y + 8, z, 7 * w, 7],
-                    ],
-                    heavy ? metal : 'leather',
-                    limb,
+                const plate: Ring[] = [
+                    [x, y - 6, z, 6.4, 7.8],
+                    [x, y, z + 2, 8.4, 10.2],
+                    [x, y + 6, z + 1, 8.1, 8.7],
+                ]
+                if (fine) plate.splice(2, 0, [x, y + 3, z + 2, 8.2, 10])
+                if (!human) for (const row of plate) row[3] *= buildWidth
+                loft(plate, heavy ? metal : 'leather', limb, false)
+                rod(
+                    hip.clone().lerp(knee, 0.59),
+                    hip.clone().lerp(knee, 0.68),
+                    9.5 * buildWidth,
+                    9.1 * buildWidth,
+                    heavy ? 'iron' : 'boot',
                 )
-                rod(v(x, y - 2, z + 3), v(x, y + 1, z + 3), 8.9 * w, 9 * w, heavy ? 'iron' : 'boot', limb)
+                if (fine) {
+                    const s = i === 0 ? -1 : 1
+                    rod(
+                        v(x + s * 7.4 * buildWidth, y, z + 4),
+                        v(x + s * 8.6 * buildWidth, y, z + 4),
+                        1.3,
+                        1.2,
+                        'bronze',
+                        6,
+                        true,
+                    )
+                }
             }
             bone++
-            rod(
-                knee.clone().lerp(ankle, -0.13),
-                ankle.clone().lerp(knee, -0.08),
-                8 * w,
-                5.3 * w,
-                heavy ? (field ? 'iron' : metal) : 'boot',
-            )
+            const boot = heavy ? metal : 'leather'
+            const section = (t: number, a: number, d: number, offset = 0): Ring => {
+                const p = knee.clone().lerp(ankle, t)
+                return [p.x, p.y, p.z + offset, a * buildWidth, d]
+            }
             if (field) {
-                rod(
-                    knee.clone().lerp(ankle, 0.12),
-                    ankle.clone().lerp(knee, 0.08),
-                    8.3 * w,
-                    5.9 * w,
-                    heavy ? metal : 'leather',
-                )
-                rod(knee.clone().lerp(ankle, 0.12), knee.clone().lerp(ankle, 0.19), 8.6 * w, 8.6 * w, trim)
+                const calf = [section(1.08, 5.8, 6.5), section(0.35, 7.9, 9.1, -1.3), section(-0.1, 7.1, 7.6)]
+                if (near) calf.splice(1, 0, section(0.82, 5.3, 6.1), section(0.53, 7, 8, -1))
+                loft(calf, boot, limb, false)
+                loft([section(0.27, 8.2, 9.1, -1), section(0.18, 8.3, 9, -0.8)], heavy ? trim : 'boot', limb, false)
                 if (near) {
-                    for (const t of [0.35, 0.79])
+                    loft([section(0.84, 6.2, 7.2), section(0.74, 6.3, 7.4)], 'boot', limb, false)
+                    if (fine) loft([section(0.51, 7.9, 8.9, -1.3), section(0.45, 8.2, 9.4, -1.3)], 'boot', limb, false)
+                }
+            } else
+                rod(
+                    knee.clone().lerp(ankle, -0.11),
+                    ankle.clone().lerp(knee, -0.1),
+                    8.1 * buildWidth,
+                    5.8 * buildWidth,
+                    boot,
+                )
+            bone++
+            const { x, y, z } = ankle
+            if (tiny && rider) return
+            const foot: Ring[] = [
+                [x, y - 9, z + 5.6, 7.5, 16.8],
+                [x, y + 4, z, 6.1, 8],
+            ]
+            if (field) foot.splice(1, 0, [x, y - 4, z + 6, 7.8, 16.5])
+            if (near) foot.splice(2, 0, [x, y - 1, z + 3.5, 7, 13])
+            if (!human) for (const row of foot) row[3] *= buildWidth
+            loft(foot, 'boot', limb, !tiny)
+            if (near) {
+                loft(
+                    [
+                        [x, y - 7, z + 11, 7.7 * buildWidth, 12.5],
+                        [x, y - 3.3, z + 11, 7.3 * buildWidth, 12],
+                        [x, y, z + 7, 6.5 * buildWidth, 9],
+                    ],
+                    boot,
+                    limb,
+                    false,
+                )
+                loft(
+                    [
+                        [x, y + 1, z, 6.9 * buildWidth, 9.1],
+                        [x, y + 3.5, z, 6.8 * buildWidth, 8.4],
+                    ],
+                    heavy ? 'iron' : 'leather',
+                    limb,
+                    false,
+                )
+            }
+        })
+    }
+    function buildArms() {
+        r.arms.forEach(({ shoulder, elbow, hand }, i) => {
+            const s = i ? 1 : -1
+            bone = B.left + i * 3
+            rod(shoulder, elbow.clone().lerp(shoulder, -0.18), 10.2 * buildWidth, 7.2 * buildWidth, heavy ? 'mail' : team)
+            if (!tiny) {
+                const { x, y, z } = shoulder
+                const width = (heavy ? 13.5 : 11.5) * buildWidth
+                const pad: Ring[] = [
+                    [x + s * 3, y - 11, z, width, 13.5],
+                    [x + s * 2, y, z, width, 13],
+                    [x - s * 1.5, y + 7, z, 6.5, 7],
+                ]
+                if (near) pad.splice(2, 0, [x + s, y + 4, z, width - 2, 11])
+                loft(pad, heavy ? metal : dark, limb)
+                if (field)
+                    loft(
+                        [
+                            [x + s * 3, y - 11.5, z, width + 0.6, 14],
+                            [x + s * 3, y - 9, z, width + 0.4, 13.9],
+                        ],
+                        heavy ? trim : 'leather',
+                        limb,
+                        false,
+                    )
+                if (orc && heavy) {
+                    const base = v(x + s * 6, y + 2, z)
+                    const tip = v(x + s * 17, y + 17, z - 3)
+                    if (field) rod(base, tip, 4.4, 0.24, 'horn', limb)
+                    else face([v(x, y + 3, z), tip, v(x + s * 12, y, z)], 'horn', true)
+                    if (near) rod(base, base.clone().lerp(tip, 0.28), 5, 4, 'rust', limb)
+                    if (fine) {
+                        // Overlap the lower lame under the shoulder cup.
+                        loft(
+                            [
+                                [x + s * 5, y - 16, z, width - 1, 13],
+                                [x + s * 4, y - 11, z, width + 0.2, 13.8],
+                            ],
+                            'mail',
+                            limb,
+                            false,
+                        )
+                        loft(
+                            [
+                                [x + s * 5, y - 16.3, z, width - 0.6, 13.4],
+                                [x + s * 5, y - 15, z, width - 0.5, 13.5],
+                            ],
+                            'rust',
+                            limb,
+                            false,
+                        )
+                    }
+                }
+                if (near) {
+                    rod(
+                        shoulder.clone().lerp(elbow, 0.4),
+                        shoulder.clone().lerp(elbow, 0.55),
+                        10 * buildWidth,
+                        10.7 * buildWidth,
+                        heavy ? 'iron' : 'leather',
+                    )
+                    const k = elbow
+                    loft(
+                        [
+                            [k.x, k.y - 7, k.z, 5, 5],
+                            [k.x + s, k.y, k.z, 8, 8.4],
+                            [k.x, k.y + 6, k.z, 6.6, 7],
+                        ],
+                        heavy ? 'iron' : dark,
+                        limb,
+                    )
+                    if (fine)
                         rod(
-                            knee.clone().lerp(ankle, t),
-                            knee.clone().lerp(ankle, t + 0.06),
-                            w * (9.2 - 3 * t),
-                            w * (9 - 3 * t),
-                            'boot',
+                            v(x + s * (width + 1), y - 5, z),
+                            v(x + s * (width + 3.1), y - 5, z),
+                            1.35,
+                            1.1,
+                            'brass',
+                            6,
+                            true,
                         )
                 }
             }
             bone++
-            const { x, y, z } = ankle
-            if (!tiny || !rider) {
-                const foot: Ring[] = [
-                    [x, y - 9, z + 6, 7.7, 16],
-                    [x, y + 4, z + 1, 6.7, 9],
-                ]
-                if (field) foot.splice(1, 0, [x, y - 4, z + 6, 7.9, 16])
-                loft(foot, 'boot', limb, !tiny)
-                if (near) {
-                    loft(
-                        [
-                            [x, y - 7, z + 11, 7.6, 12],
-                            [x, y - 3, z + 11, 7.4, 11],
-                            [x, y, z + 7, 6.4, 8],
-                        ],
-                        heavy ? metal : 'leather',
-                        limb,
-                    )
-                    rod(v(x, y + 2, z), v(x, y + 4, z), 7.4, 7.2, trim)
+            const at = (t: number) => elbow.clone().lerp(hand, t)
+            const cuff = heavy ? 'iron' : 'leather'
+            if (field) {
+                rod(at(-0.11), at(0.37), 6.7 * buildWidth, 7.6 * buildWidth, human ? (heavy ? 'mail' : team) : skin)
+                rod(at(0.25), at(0.95), 8.3 * buildWidth, 4.7 * buildWidth, cuff)
+                rod(at(0.74), at(0.84), 6.2 * buildWidth, 6 * buildWidth, heavy ? trim : 'boot')
+                if (near) rod(at(0.26), at(0.34), 8.4 * buildWidth, 8.2 * buildWidth, heavy ? metal : 'boot')
+            } else rod(at(-0.12), at(1.07), 7.8 * buildWidth, 5.4 * buildWidth, cuff)
+            bone++
+            if (tiny) return
+            const { x, y, z } = hand
+            const alongShaft = i === 1 && (pike || r.type === 'cavalry')
+            const palm: Ring[] = [
+                [x, y - 6, z, 4.4, 5],
+                [x, y - 2, z, 6.4, 6.3],
+                [x, y + 5.8, z, 5, 5.6],
+            ]
+            if (!near) {
+                palm[0] = [x, y - 6, z, 5.8, 6.1]
+                palm.splice(1, 1)
+            }
+            if (!human) for (const row of palm) row[3] *= buildWidth
+            loft(palm, human ? 'boot' : skin, limb)
+            if (near) {
+                const finger = human ? (heavy ? 'iron' : 'leather') : skin
+                const local = (a: number, b: number, d: number) =>
+                    alongShaft ? v(x + s * a * buildWidth, y + d, z + b) : v(x + s * a * buildWidth, y + b, z + d)
+                for (let j = 0; j < 4; j++) {
+                    const h = j * 2.5 - 4
+                    const mid = local(1, h, 6.1)
+                    rod(local(5.2, h, 2.6), mid.clone().lerp(local(5.2, h, 2.6), -0.19), 1.45, 1.5, finger, fine ? 5 : 4)
+                    rod(mid.clone().lerp(local(-3.8, h, 4.2), -0.12), local(-3.8, h, 4.2), 1.5, 1.25, finger, fine ? 5 : 4)
                 }
+                rod(local(-4, 4.6, 0), local(-4.5, 1, 5), 2.3, 1.6, finger, fine ? 5 : 4, true)
             }
         })
     }
@@ -631,7 +822,11 @@ export function buildTroop(r: TroopRig) {
         for (const s of sides) {
             if (!tiny) {
                 rod(board(s * 26, 73), board(s * 26, 141), 2.2, 2.2, trim)
-                if (near) for (let i = 0; i < 6; i++) oval(board(s * 24, 79 + i * 11, 2), 0.95, 0.95, 0.9, 'brass', 4)
+                if (near)
+                    for (let i = 0; i < 6; i++) {
+                        const y = 79 + i * 11
+                        rod(board(s * 24, y, 0.6), board(s * 24, y, 2), 1.15, 0.86, 'brass', 5, true)
+                    }
             }
             const top = board(s * 19, 127, 4),
                 mid = board(s * 3, 114, 4),
@@ -654,7 +849,7 @@ export function buildTroop(r: TroopRig) {
         for (let i = 0; i < m; i++) {
             face([v(center.x, 108, 58), pt(i, 34, 0), pt(i + 1, 34, 0)], dark, true)
             if (!tiny) face([pt(i, 31, 1), pt(i, 35, 1), pt(i + 1, 35, 1), pt(i + 1, 31, 1)], 'rust')
-            if (near && i % 2 === 0) oval(pt(i, 33, 1), 1.3, 1.3, 1.4, 'bronze', 4)
+            if (near && i % 2 === 0) rod(pt(i, 33, 0), pt(i, 33, 2.2), 1.5, 1.15, 'bronze', 5, true)
         }
         if (!tiny) oval(v(center.x, 108, 57), 11, 11, 8, 'iron')
         for (const s of sides) face([pt(0, 16 * s, 7), pt(0, 23 * s, 7), v(center.x, 82, 58)], 'horn', true)
@@ -759,75 +954,11 @@ export function buildTroop(r: TroopRig) {
         }
         bone = B.right + 2
         const hand = r.arms[1]!.hand
-        rod(v(hand.x, 7, hand.z + 14), v(hand.x, 138, hand.z - 4), 1.85, 2.2, 'oak')
+        rod(staffTip(hand), v(hand.x, 138, hand.z - 4), 1.85, 2.2, 'oak')
         if (field) rod(v(hand.x, 135, hand.z - 4), v(hand.x, 141, hand.z - 4), 3, 2.2, 'bronze')
     }
     function arms() {
-        r.arms.forEach(({ shoulder, elbow, hand }, i) => {
-            bone = B.left + i * 3
-            rod(shoulder, elbow.clone().lerp(shoulder, -0.19), 11 * w, 7.6 * w, heavy ? 'mail' : team)
-            if (!tiny) {
-                const { x, y, z } = shoulder
-                loft(
-                    [
-                        [x, y - 10, z, 15 * w, 15],
-                        [x, y, z, 14 * w, 15],
-                        [x, y + 8, z, 8 * w, 9],
-                    ],
-                    heavy ? metal : dark,
-                    limb,
-                )
-                if (field) {
-                    loft(
-                        [
-                            [x, y - 11, z, 15.5 * w, 15.6],
-                            [x, y - 8, z, 15.3 * w, 15.6],
-                        ],
-                        trim,
-                        limb,
-                        false,
-                    )
-                    if (orc && heavy)
-                        rod(
-                            shoulder.clone().add(v((i * 2 - 1) * 6, 3, 0)),
-                            shoulder.clone().add(v((i * 2 - 1) * 17, 17, 0)),
-                            4,
-                            0.3,
-                            'horn',
-                        )
-                }
-                if (near) {
-                    rod(
-                        shoulder.clone().lerp(elbow, 0.41),
-                        shoulder.clone().lerp(elbow, 0.56),
-                        12 * w,
-                        12.3 * w,
-                        heavy ? metal : 'leather',
-                        limb,
-                        true,
-                    )
-                    oval(elbow, 8 * w, 8, 9, 'iron')
-                }
-            }
-            bone++
-            rod(elbow.clone().lerp(hand, -0.1), hand, 7.8 * w, 5 * w, heavy ? metal : skin)
-            if (field) {
-                rod(elbow.clone().lerp(hand, 0.3), hand.clone().lerp(elbow, 0.13), 8 * w, 6 * w, heavy ? 'iron' : 'leather')
-                rod(hand.clone().lerp(elbow, 0.21), hand.clone().lerp(elbow, 0.13), 6.6 * w, 6.5 * w, trim)
-            }
-            bone++
-            if (!tiny) oval(hand, 6 * w, 6.7, 6.5, 'boot')
-            if (near)
-                for (let j = -1; j <= 1; j++)
-                    rod(
-                        hand.clone().add(v(-4, j * 2, 4)),
-                        hand.clone().add(v(4, j * 2, 4)),
-                        1.8,
-                        1.6,
-                        heavy ? 'iron' : 'leather',
-                        4,
-                    )
-        })
+        buildArms()
         bone = B.left + 2
         if (pike) shield()
         if (r.type === 'infantry') roundShield()
@@ -843,135 +974,29 @@ export function buildTroop(r: TroopRig) {
             if (!tiny) block(v(0, 93, -27), 14, 11, 5, 'hide')
         }
     }
-    function mount() {
-        const coat = wolf ? 'fur' : 'bay',
-            hair = wolf ? 'ash' : 'mane'
-        bone = B.mount
-        // Longitudinal sections from the haunches to the breast.
-        const barrel: Ring[] = [
-            [0, 109, -83, 20, 23],
-            [0, 114, -55, 37, 37],
-            [0, 111, 14, 34, wolf ? 31 : 38],
-            [0, 116, 52, 36, 36],
-            [0, 119, 78, 21, 25],
-        ]
-        if (near) barrel.splice(2, 0, [0, 111, -25, 35, 35])
-        sweep(tiny ? [barrel[0]!, barrel[1]!, barrel[3]!, barrel[4]!] : barrel, coat, n, v(1, 0, 0), front, v(0, -1, 0))
-        const poll = v(0, wolf ? 152 : 180, wolf ? 96 : 87)
-        rod(v(0, 119, 47), poll, 32, wolf ? 25 : 18, coat, n)
-        if (!tiny) {
-            rod(v(0, 115, 0), v(0, 115, -40), 40, 37, team, n, true)
-            if (near)
-                for (const s of sides) {
-                    const x = s * 38
-                    for (const y of [92, 98]) rod(v(x, y, -40), v(x, y, 0), 1.7, 1.7, y === 92 ? trim : dark, 5)
-                    rod(v(x, 132, 2), v(s * 45, 76, 8), 1.5, 1.6, 'boot', 5)
-                    rod(v(s * 45, 76, -2), v(s * 45, 76, 20), 2, 2, 'iron', 5)
-                    rod(v(s * 29, 127, 52), v(s * 9, 93, 77), 3.5, 3.5, 'leather', 5)
-                }
-            rod(v(0, 118, 14), v(0, 118, -19), 39, 39, 'leather', n, true)
-            rod(v(0, 141, 45), poll.clone().add(v(0, 5, -7)), 15, 10, hair, limb)
-            if (field) {
-                for (const s of sides) {
-                    strap(v(s * 38, 142, 0), v(s * 37, 91, 0), 3, 'boot')
-                    block(v(s * 31, 130, -42), 9, 13, 14, 'leather')
-                    block(v(s * 35, 135, -42), 7, 6, 15, 'hide')
-                    if (wolf)
-                        for (let i = 0; i < 4; i++)
-                            rod(v(22 * s, 145 - i * 4, 80 - i * 7), v(31 * s, 133 - i * 5, 62 - i * 7), 10, 1, 'ash')
-                }
-                rod(v(0, 132, 61), v(0, 137, 66), 32, 31, dark, n)
-            }
+    // Bind each end of the leather strip to its own joint. The two sides
+    // have opposing normals and move with the same baked transforms.
+    function link(a: P, b: P, start: number, end: number, width: number) {
+        const previous = bone
+        const normal = b.clone().sub(a).cross(up).normalize()
+        const offset = up.clone().multiplyScalar(width)
+        for (const side of sides) {
+            const n = normal.clone().multiplyScalar(side)
+            bone = start
+            const low = vertex(a.clone().sub(offset), n, 'boot')
+            const high = vertex(a.clone().add(offset), n, 'boot')
+            bone = end
+            const left = vertex(b.clone().sub(offset), n, 'boot')
+            const right = vertex(b.clone().add(offset), n, 'boot')
+            if (side > 0) index.push(low, left, right, low, right, high)
+            else index.push(low, right, left, low, high, right)
         }
-        if (tiny)
-            for (const s of sides)
-                face([v(s * 38, 139, -41), v(s * 38, 89, -41), v(s * 38, 89, 6), v(s * 38, 139, 6)], team, true)
-        bone = B.muzzle
-        const nose = v(0, wolf ? 137 : 146, wolf ? 138 : 125)
-        if (tiny) rod(poll, nose, 23, 11, coat, 4, true)
-        else {
-            oval(poll, 21, 24, 24, coat, n)
-            rod(poll, nose, 21, 12, wolf ? 'ash' : coat, n)
-            oval(nose, 13, 13, 15, wolf ? 'charcoal' : 'mane', limb)
-            if (field) {
-                rod(nose.clone().lerp(poll, 0.19), nose.clone().lerp(poll, 0.29), 16, 17, 'boot', n)
-                rod(poll.clone().lerp(nose, 0.07), poll.clone().lerp(nose, 0.17), 24, 24, trim, n)
-            }
-        }
-        for (const s of sides) {
-            if (wolf && field) {
-                rod(poll.clone().add(v(s * 10, 5, 0)), poll.clone().add(v(s * 25, -21, -13)), 14, 2, 'ash')
-                rod(poll.clone().add(v(s * 11, 4, 4)), poll.clone().add(v(s * 28, -6, -13)), 12, 1, 'fur')
-            }
-            rod(
-                poll.clone().add(v(s * 12, 12, 0)),
-                poll.clone().add(v(s * 17, wolf ? 43 : 35, -5)),
-                wolf ? 10 : 6,
-                0.7,
-                hair,
-                limb,
-            )
-            if (!tiny) {
-                const eye = poll.clone().add(v(s * 16, 2, 17))
-                oval(eye, 3.8, 3, 4, 'shadow', 5)
-                if (field) {
-                    rod(eye.clone().add(v(0, 3, -6)), eye.clone().add(v(1, 2, 4)), 3, 1.4, coat, 5)
-                    oval(eye.clone().add(v(s * 2, 0, 3)), 1.7, 1.25, 1.5, wolf ? 'eye' : 'bay', 4)
-                    rod(nose.clone().add(v(s * 13, 4, 0)), v(s * 10, 174, 39), 1.2, 1.2, 'boot', 4)
-                    rod(poll.clone().add(v(s * 19, 5, 3)), nose.clone().add(v(s * 13, 7, 0)), 2.1, 1.8, 'leather', 4)
-                    if (wolf) rod(nose.clone().add(v(s * 9, -4, 4)), nose.clone().add(v(s * 10, -15, 5)), 3, 0.35, 'horn')
-                    if (near) oval(nose.clone().add(v(s * 7, 3, 12)), 2.3, 3.4, 2, 'shadow', 5)
-                }
-            }
-        }
-        bone = B.tail
-        const root = v(0, 127, -72),
-            bend = v(0, 91, wolf ? -133 : -97)
-        rod(root, bend, 9, wolf ? 17 : 12, hair)
-        rod(bend, v(3, wolf ? 65 : 39, wolf ? -161 : -112), wolf ? 17 : 12, 2, hair)
-        r.limbs.forEach(({ hip, joint, foot }, i) => {
-            bone = B.limb + 3 * i
-            const hind = i >= 2,
-                side = i % 2 ? 1 : -1
-            if (field) {
-                const knee = hip
-                    .clone()
-                    .lerp(joint, 0.47)
-                    .add(v(side * 1, -2, hind ? (wolf ? 24 : 19) : wolf ? -7 : 5))
-                rod(hip, knee, 20, hind ? 16 : 12, coat)
-                rod(knee, joint.clone().lerp(hip, -0.08), hind ? 16 : 12, 7.4, coat)
-                oval(knee, hind ? 16 : 12, 14, hind ? 17 : 12, coat)
-            } else rod(hip, joint.clone().lerp(hip, -0.08), wolf ? 16 : 18, 8, coat)
-            if (!tiny) {
-                if (field) oval(hip, 18, 27, 22, coat)
-                if (field) oval(joint, 9, 11, 10, hair)
-            }
-            bone++
-            if (field) {
-                const pastern = joint
-                    .clone()
-                    .lerp(foot, 0.77)
-                    .add(v(0, -1, wolf ? -7 : -4))
-                rod(joint, pastern, 7.8, 5, coat)
-                rod(pastern, foot, 6.5, 6, wolf ? 'ash' : coat)
-                oval(pastern, 6.5, 8, 7, hair)
-            } else rod(joint, foot, 8, wolf ? 6 : 5, coat)
-            if (field) rod(foot, foot.clone().lerp(joint, 0.32), 7.5, 6, wolf ? 'ash' : 'mane')
-            bone++
-            const { x, z } = foot
-            loft(
-                [
-                    [x, 0, z + 4, wolf ? 11 : 9, wolf ? 16 : 11],
-                    [x, 13, z, 7, 8],
-                ],
-                wolf ? 'fur' : 'charcoal',
-                limb,
-                !tiny,
-            )
-            if (near && wolf) for (const t of [-1, 0, 1]) oval(v(x + t * 5, 4, z + 13), 4, 4, 6, 'ash', 5)
-        })
+        bone = previous
     }
-    for (level = 0; level < 5; level++) {
+    function bind(id: number) {
+        bone = id
+    }
+    for (level of levels) {
         const start = index.length
         fine = level === 0
         near = level <= 1
@@ -979,8 +1004,9 @@ export function buildTroop(r: TroopRig) {
         tiny = level === 4
         n = [12, 8, 6, 4, 4][level]!
         limb = [8, 6, 4, 3, 3][level]!
-        if (rider) mount()
-        body()
+        if (rider) mountMesh(r, level, { bind, link, loft, face, rod, patch })
+        if (human) humanBody()
+        else demonBody()
         head()
         arms()
         legs()
@@ -988,7 +1014,7 @@ export function buildTroop(r: TroopRig) {
     }
     const geometry = new T.BufferGeometry()
     geometry.setAttribute('position', new T.Float32BufferAttribute(positions, 3))
-    geometry.setAttribute('uv', new T.Uint16BufferAttribute(texcoords, 2, true))
+    if (textured) geometry.setAttribute('uv', new T.Uint16BufferAttribute(texcoords, 2, true))
     geometry.setAttribute(
         'normal',
         new T.Int16BufferAttribute(
@@ -998,8 +1024,10 @@ export function buildTroop(r: TroopRig) {
         ),
     )
     geometry.setAttribute('color', new T.Uint16BufferAttribute(colors, 3, true))
-    geometry.setAttribute('guardSurface', new T.Uint8BufferAttribute(surface, 2, true))
-    geometry.setAttribute('guardJoints', new T.Uint8BufferAttribute(joints, 3))
+    geometry.setAttribute('guardSurface', new T.Uint8BufferAttribute(surface, 4, true))
+    // Rigid vertices have no second joint or weight. WebGL supplies zero
+    // for the missing y/z components of the shared vec3 depth shader input.
+    geometry.setAttribute('guardJoints', new T.Uint8BufferAttribute(joints, 1))
     geometry.setIndex(index)
     geometry.name = r.name
     return { geometry, ranges }

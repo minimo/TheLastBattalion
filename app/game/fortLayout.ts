@@ -2,7 +2,7 @@ import { TILE_PX } from './constants'
 import type { Fort, FortKind, Point } from '../types/game'
 import {
     CASTLE_ASSAULT_CELLS, CASTLE_CORE, CASTLE_DEPTH, CASTLE_FOOT_SPAWN_CELLS, CASTLE_FRONT_GATE, CASTLE_MARGIN, CASTLE_MOUNTED_SPAWN_CELLS,
-    CASTLE_TOWER_CELLS, CASTLE_WIDTH, castleCellAt, castleGameCoord, isCastleBlocked, shapeCastleGroundAt,
+    CASTLE_TOWER_CELLS, CASTLE_WIDTH, CASTLE_GROUND_RADII, castleCellAt, castleGameCoord, isCastleBlocked, shapeCastleGroundAt,
 } from './castleLayout'
 
 /**
@@ -177,11 +177,39 @@ export function fortGroundAt(fort: FortFrame, x: number, y: number, ground: numb
         const { lx, ly } = gridToLocal(fort, x / TILE_PX, y / TILE_PX)
         return shapeCastleGroundAt(lx, ly, ground, h)
     }
-    const area = fortFootprint(fort)
+    return campGroundAt(fortFootprint(fort), x, y, ground, h)
+}
+
+function campGroundAt(area: ReturnType<typeof fortFootprint>, x: number, y: number, ground: number, h: number) {
     const outside = Math.hypot(Math.max(area.minX - x, 0, x - area.maxX), Math.max(area.minY - y, 0, y - area.maxY))
     if (outside >= CAMP_APRON) return undefined
     const t = outside / CAMP_APRON
     return h + (ground - h) * (1 - t * t * (3 - 2 * t))
+}
+
+/** 描画用。砦の位置と向きが決まった時点で、地形が変わりうる範囲を求めておく。 */
+export function createFortGroundSampler(forts: readonly (FortFrame & Pick<Fort, 'groundHeight'>)[]) {
+    const regions = forts.map(fort => {
+        if (fort.kind === 'castle') {
+            const { x, y } = fortCenter(fort)
+            const rx = CASTLE_GROUND_RADII.x * TILE_PX, ry = CASTLE_GROUND_RADII.y * TILE_PX
+            return { fort, area: undefined, minX: x - rx, maxX: x + rx, minY: y - ry, maxY: y + ry }
+        }
+        const area = fortFootprint(fort)
+        return {
+            fort, area, minX: area.minX - CAMP_APRON, maxX: area.maxX + CAMP_APRON,
+            minY: area.minY - CAMP_APRON, maxY: area.maxY + CAMP_APRON,
+        }
+    })
+    return (x: number, y: number, h: number) => {
+        // 境界が重なる場合は従来と同じ順番で高さを合成する。
+        for (const r of regions) {
+            if (x < r.minX || x > r.maxX || y < r.minY || y > r.maxY) continue
+            const ground = r.fort.groundHeight
+            h = (r.area ? campGroundAt(r.area, x, y, ground, h) : fortGroundAt(r.fort, x, y, ground, h)) ?? h
+        }
+        return h
+    }
 }
 
 export function createFortGeometry(fort: FortFrame) {

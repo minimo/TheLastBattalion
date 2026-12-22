@@ -1,10 +1,13 @@
 import * as THREE from 'three'
 import type { Soldier } from '../../types/game'
 import type { ArmyView, createArmyVisibility } from './armyVisibility'
+import { gaitOffset, packPose, troopSeed } from './troopVariation'
 import { rigs, type TroopRig } from './troopRig'
+import { shadowIndex } from './troopShadow'
 import { buildTroop } from './troopMesh'
 import { TroopMotion, troopPoses } from './troopMotion'
 import { animate, createGuardCore, loadGuard, type GuardRange } from './guardModel'
+import { ContactPoses, contactLimit } from './troopContact'
 import { GuardMotion, GUARD_LOD } from './guard'
 type Surface = (x: number, z: number) => number
 type Visibility = ReturnType<typeof createArmyVisibility>
@@ -12,8 +15,50 @@ type Model = Awaited<ReturnType<typeof loadGuard>>
 
 const names = ['guard', 'guard:medium', 'guard:field', 'guard:line', 'guard:far']
 
-// Each instance needs just two vec4s (position, heading and pose). Unlike
-// per-part transforms the layout stays the same throughout the zoom range.
+// A template can serve several levels and survive multiple matches.
+const shadows = new WeakMap<THREE.BufferGeometry, ReturnType<typeof shadowIndex>>()
+
+// Close poses interpolate every step, so keep a single upload there.
+// At LOD 4 only the position and primary row normally change on a march.
+class TroopStream {
+    readonly array: Float32Array
+    readonly buffer: THREE.InstancedInterleavedBuffer
+    private first = Infinity
+    private last = 0
+
+    constructor(capacity: number, stride: number) {
+        this.array = new Float32Array(capacity * stride)
+        this.buffer = new THREE.InstancedInterleavedBuffer(this.array, stride).setUsage(THREE.DynamicDrawUsage)
+    }
+
+    mark(i: number) {
+        this.first = Math.min(this.first, i)
+        this.last = i + this.buffer.stride
+    }
+
+    finish() {
+        if (!this.last) return 0
+        const bytes = (this.last - this.first) * Float32Array.BYTES_PER_ELEMENT
+        // A shadow-only batch can skip a draw. Retain any unconsumed span.
+        for (const range of this.buffer.updateRanges) {
+            this.first = Math.min(this.first, range.start)
+            this.last = Math.max(this.last, range.start + range.count)
+        }
+        this.buffer.clearUpdateRanges()
+        this.buffer.addUpdateRange(this.first, this.last - this.first)
+        this.buffer.needsUpdate = true
+        this.first = Infinity
+        this.last = 0
+        return bytes
+    }
+
+    copyPrefix(source: TroopStream) {
+        this.array.set(source.array)
+        this.first = 0
+        this.last = source.array.length
+    }
+}
+
 function createBatch(
     group: THREE.Group,
     source: THREE.BufferGeometry,
@@ -21,31 +66,53 @@ function createBatch(
     depth: THREE.Material,
     level: number,
     body: GuardRange,
-    shadow: GuardRange,
+    silhouette: GuardRange,
+    sharedWithBody: boolean,
     cast: boolean,
     name = names[level]!,
 ) {
+    // Only the far body and the built-in guard share colour and depth indices.
+    let prepared = cast && sharedWithBody ? shadows.get(source) : undefined
+    if (cast && sharedWithBody && !prepared) {
+        prepared = shadowIndex(source, silhouette, true)
+        shadows.set(source, prepared)
+    }
+    const shadow = prepared?.range ?? silhouette
+    const index = prepared?.index ?? source.index
+    const split = level === 4
+    const stride = split ? 4 : 8
+    const poseOffset = split ? 0 : 4
     const create = (capacity: number) => {
         const geometry = new THREE.InstancedBufferGeometry()
         for (const [key, attribute] of Object.entries(source.attributes)) geometry.setAttribute(key, attribute)
-        geometry.setIndex(source.index)
+        geometry.setIndex(index)
         geometry.name = name
         geometry.setDrawRange(body.start, body.count)
-        const data = new THREE.InstancedInterleavedBuffer(new Float32Array(capacity * 8), 8)
-        data.setUsage(THREE.DynamicDrawUsage)
-        geometry.setAttribute('guardRoot', new THREE.InterleavedBufferAttribute(data, 4, 0))
-        geometry.setAttribute('guardPose', new THREE.InterleavedBufferAttribute(data, 4, 4))
-        return { geometry, data }
+        const root = new TroopStream(capacity, stride)
+        const pose = split ? new TroopStream(capacity, stride) : root
+        geometry.setAttribute('guardRoot', new THREE.InterleavedBufferAttribute(root.buffer, 4, 0))
+        geometry.setAttribute('guardPose', new THREE.InterleavedBufferAttribute(pose.buffer, 4, poseOffset))
+        return { geometry, root, pose }
     }
-    let { geometry, data } = create(level === 0 ? GUARD_LOD.high : level === 1 ? GUARD_LOD.close : 128)
+    let { geometry, root, pose } = create(level === 0 ? GUARD_LOD.high : level === 1 ? GUARD_LOD.close : 128)
     const mesh = new THREE.Mesh(geometry, material)
     mesh.frustumCulled = false
     mesh.visible = false
     mesh.castShadow = cast
     mesh.receiveShadow = true
     mesh.customDepthMaterial = depth
-    mesh.onBeforeShadow = () => geometry.setDrawRange(shadow.start, shadow.count)
-    mesh.onAfterShadow = () => geometry.setDrawRange(body.start, body.count)
+    // Offscreen casters follow the visible prefix in the same pose stream.
+    // Keep the mesh active even when only its shadow reaches the camera.
+    let submitted = 0,
+        visible = 0
+    mesh.onBeforeShadow = () => {
+        geometry.instanceCount = submitted
+        geometry.setDrawRange(shadow.start, shadow.count)
+    }
+    mesh.onAfterShadow = () => {
+        geometry.instanceCount = visible
+        geometry.setDrawRange(body.start, body.count)
+    }
     group.add(mesh)
     const release = () => {
         // All levels reference the same static buffers. Only free the instance stream here.
@@ -53,67 +120,67 @@ function createBatch(
         for (const key in source.attributes) geometry.deleteAttribute(key)
         geometry.dispose()
     }
+    // Adjacent soldiers in a formation often share exactly the same heading.
+    let heading = NaN,
+        c = 0,
+        sn = 0
     let count = 0,
-        first = Infinity,
-        last = 0
+        shadowOnly = 0
     return {
         level,
-        write(s: Soldier, y: number, motion: Pick<GuardMotion, 'row' | 'incline' | 'blend'>) {
-            if (count === data.count) {
-                const next = create(data.count * 2)
-                next.data.array.set(data.array)
+        write(s: Soldier, y: number, seed: number, motion: Pick<GuardMotion, 'row' | 'incline' | 'blend'>, only: boolean) {
+            if (only) shadowOnly++
+            if (count === root.buffer.count) {
+                const next = create(root.buffer.count * 2)
+                next.root.copyPrefix(root)
+                if (split) next.pose.copyPrefix(pose)
                 release()
                 geometry = mesh.geometry = next.geometry
-                data = next.data
-                first = 0
+                root = next.root
+                pose = next.pose
             }
-            const i = count++ * 8,
-                a = data.array
+            const i = count++ * stride,
+                j = i + poseOffset
+            const p = root.array,
+                q = pose.array
             const x = Math.fround(s.x),
-                z = Math.fround(s.y),
-                c = Math.fround(Math.cos(s.heading)),
-                sn = Math.fround(Math.sin(s.heading))
+                z = Math.fround(s.y)
             y = Math.fround(y)
-            if (
-                a[i] === x &&
-                a[i + 1] === y &&
-                a[i + 2] === z &&
-                a[i + 3] === c &&
-                a[i + 4] === motion.row &&
-                a[i + 5] === motion.incline &&
-                a[i + 6] === motion.blend &&
-                a[i + 7] === sn
-            )
-                return
-            a[i] = x
-            a[i + 1] = y
-            a[i + 2] = z
-            a[i + 3] = c
-            a[i + 4] = motion.row
-            a[i + 5] = motion.incline
-            a[i + 6] = motion.blend
-            a[i + 7] = sn
-            first = Math.min(first, i)
-            last = i + 8
+            if (p[i] !== x || p[i + 1] !== y || p[i + 2] !== z || p[i + 3] !== motion.row) {
+                p[i] = x
+                p[i + 1] = y
+                p[i + 2] = z
+                p[i + 3] = motion.row
+                root.mark(i)
+            }
+            const secondary = packPose(seed, motion.incline)
+            if (heading !== s.heading) {
+                heading = s.heading
+                c = Math.fround(Math.cos(heading))
+                sn = Math.fround(Math.sin(heading))
+            }
+            if (q[j] !== c || q[j + 1] !== secondary || q[j + 2] !== motion.blend || q[j + 3] !== sn) {
+                q[j] = c
+                q[j + 1] = secondary
+                q[j + 2] = motion.blend
+                q[j + 3] = sn
+                pose.mark(i)
+            }
         },
         finish() {
-            const changed = mesh.visible !== count > 0 || geometry.instanceCount !== count
-            geometry.instanceCount = count
-            mesh.visible = count > 0
-            count = 0
-            const bytes = last > 0 ? (last - first) * 4 : 0
-            if (bytes) {
-                for (const range of data.updateRanges) {
-                    first = Math.min(first, range.start)
-                    last = Math.max(last, range.start + range.count)
-                }
-                data.clearUpdateRanges()
-                data.addUpdateRange(first, last - first)
-                data.needsUpdate = true
+            const changed = submitted !== count || visible !== count - shadowOnly
+            submitted = count
+            visible = count - shadowOnly
+            geometry.instanceCount = visible
+            mesh.visible = submitted > 0
+            count = shadowOnly = 0
+            const bytes = root.finish() + (split ? pose.finish() : 0)
+            return {
+                bytes,
+                changed,
+                shadowChanged: cast && (changed || bytes > 0),
+                shadowTriangles: cast ? submitted * (shadow.count / 3) : 0,
             }
-            first = Infinity
-            last = 0
-            return { bytes, changed }
         },
         dispose() {
             mesh.removeFromParent()
@@ -122,40 +189,126 @@ function createBatch(
     }
 }
 
-// Share immutable CPU templates across battles. Each scene owns its GPU resources.
-const templates = new Map<TroopRig, ReturnType<typeof buildTroop>>()
+// Keep the overview independent of the much larger close-up buffers.
+// Each group ends with the same shadow silhouette, even when zooming in first.
+const groups = [[0, 1, 4], [2, 3, 4], [4]] as const
+const templates = groups.map(() => new Map<TroopRig, ReturnType<typeof buildTroop>>())
+const tallest = Math.max(...Object.values(rigs).flatMap((army) => Object.values(army).map((r) => r.height)))
+
+function template(rig: TroopRig, tier: number) {
+    const cache = templates[tier]!
+    let model = cache.get(rig)
+    if (!model) {
+        model = buildTroop(rig, groups[tier]!)
+        // Prepare dedicated depth ranges in the same idle slice as the mesh.
+        if (tier !== 2) shadowIndex(model.geometry, model.ranges.at(-1)!, false)
+        cache.set(rig, model)
+    }
+    return model
+}
+
+// Keep a short sorted prefix without allocating or sorting the full crowd.
+// Store indices so the buffers never retain soldiers from a previous battle.
+class FocusList {
+    readonly entries
+    count = 0
+
+    constructor(limit: number) {
+        this.entries = Array.from({ length: limit }, () => ({ index: 0, id: 0, score: 0, distance: 0, high: false }))
+    }
+
+    get cutoff() {
+        return this.count < this.entries.length ? Infinity : this.entries[this.count - 1]!.score
+    }
+
+    offer(index: number, id: number, score: number, distance: number, high = false) {
+        const list = this.entries
+        let i = this.count
+        if (i === list.length) {
+            const last = list[i - 1]!
+            if (score > last.score || (score === last.score && id >= last.id)) return
+            i--
+        } else this.count++
+        const entry = list[i]!
+        while (i > 0) {
+            const prior = list[i - 1]!
+            if (prior.score < score || (prior.score === score && prior.id <= id)) break
+            list[i--] = prior
+        }
+        entry.index = index
+        entry.id = id
+        entry.score = score
+        entry.distance = distance
+        entry.high = high
+        list[i] = entry
+    }
+}
+
 export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?: THREE.MeshStandardMaterial) {
     const base = createGuardCore(),
         motion = new GuardMotion()
-    const batches = new Map<number, ReturnType<typeof createBatch>>()
+    // The numeric key is bounded by rig count × five LODs × two shadow states.
+    // Keep a dense list for finish/dispose and direct lookup for per-soldier writes.
+    const batches: ReturnType<typeof createBatch>[] = []
+    const byKey: ReturnType<typeof createBatch>[] = []
     const movement = new TroopMotion()
     const poses = troopPoses()
+    const guardContact = new ContactPoses(base.poses)
+    const troopContact = new ContactPoses(poses)
+    const weights = new Map<Soldier, number>()
     const material = new THREE.MeshStandardMaterial({ vertexColors: true })
     const closeMaterial = material.clone()
     if (atlas) closeMaterial.map = atlas.map
     animate(closeMaterial, poses, true)
     const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking })
     animate(material, poses, true)
-    animate(depth, poses)
+    animate(depth, poses, true)
     const previous = new WeakMap<Soldier, number>()
     const close = new Map<Soldier, number>()
-    const candidates: { soldier: Soldier; score: number; high: boolean }[] = []
+    const contacts = new FocusList(contactLimit + 1)
+    const details = new FocusList(GUARD_LOD.close)
     const center = new THREE.Vector3()
     let hd: Model | undefined,
         requested = false,
         destroyed = false
     let focal = 0,
-        ortho = false
+        ortho = false,
+        overview = false,
+        detail = false
     const { enter, exit } = GUARD_LOD
+
+    // Prepare CPU templates in short idle slices, field levels first. Never
+    // upload it until needed or substitute a lower level while waiting.
+    const pending = [new Set<TroopRig>(), new Set<TroopRig>()] as const
+    let idle: number | undefined
+    function warm(deadline: IdleDeadline) {
+        idle = undefined
+        if (destroyed) return
+        const end = performance.now() + 3
+        while (pending[1].size || pending[0].size) {
+            if (deadline.timeRemaining() < 5 || performance.now() >= end) {
+                idle = requestIdleCallback(warm)
+                break
+            }
+            const tier = pending[1].size ? 1 : 0
+            const rig = pending[tier].values().next().value!
+            pending[tier].delete(rig)
+            template(rig, tier)
+        }
+    }
+
     function batch(level: number, cast: boolean, rig: TroopRig) {
         const key = ((rig.id + 1) * 5 + level) * 2 + Number(cast)
-        let result = batches.get(key)
+        let result = byKey[key]
         if (!result) {
             if (rig.id >= 0) {
-                let model = templates.get(rig)
-                if (!model) {
-                    model = buildTroop(rig)
-                    templates.set(rig, model)
+                const tier = Math.floor(level / 2)
+                const model = template(rig, tier)
+                if (typeof requestIdleCallback === 'function') {
+                    pending[tier]?.delete(rig)
+                    if (tier === 2 && !templates[1]!.has(rig)) pending[1].add(rig)
+                    if (detail && tier > 0 && !templates[0]!.has(rig)) pending[0].add(rig)
+                    if (idle === undefined && (pending[1].size || pending[0].size)) idle = requestIdleCallback(warm)
                 }
                 result = createBatch(
                     group,
@@ -163,27 +316,29 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
                     level < 2 ? closeMaterial : material,
                     depth,
                     level,
-                    model.ranges[level]!,
-                    model.ranges[4]!,
+                    model.ranges[level % 2]!,
+                    model.ranges.at(-1)!,
+                    tier === 2,
                     cast,
                     rig.name + ':lod' + level,
                 )
-                batches.set(key, result)
-                return result
+            } else {
+                const source = level < 2 ? hd! : base
+                const mat = level === 1 ? hd!.lighter : source.material
+                result = createBatch(
+                    group,
+                    source.geometry,
+                    mat,
+                    base.depth,
+                    level,
+                    source.ranges[level < 2 ? level : level - 2]!,
+                    source.ranges[2]!,
+                    source === base,
+                    cast,
+                )
             }
-            const source = level < 2 ? hd! : base
-            const mat = level === 1 ? hd!.lighter : source.material
-            result = createBatch(
-                group,
-                source.geometry,
-                mat,
-                base.depth,
-                level,
-                source.ranges[level < 2 ? level : level - 2]!,
-                source.ranges[2]!,
-                cast,
-            )
-            batches.set(key, result)
+            byKey[key] = result
+            batches.push(result)
         }
         return result
     }
@@ -194,27 +349,41 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
                 closeMaterial.color.setScalar(1 / 0.8)
             }
             ortho = view?.camera.projectionMatrix.elements[15] === 1
+            detail = !!view?.guardDetail
+            if (!detail) pending[0].clear()
             focal = view ? (view.viewportHeight * view.camera.projectionMatrix.elements[5]!) / 2 : 0
             close.clear()
-            candidates.length = 0
-            if (!view?.guardDetail || (!ortho && visibility.nearestCell > (10 * focal) / exit[1])) return
+            weights.clear()
+            contacts.count = details.count = 0
+            // Use the exit threshold so even a rider previously in LOD 3 must
+            // be far. Cell bounds also cover wading and offscreen casters.
+            const nearest = ortho ? 1 : visibility.nearestCell
+            overview = focal > 0 && nearest > (tallest * focal) / exit[3]
+            if (!view || nearest > (tallest * focal) / enter[2]) return
+            const limit2 = (focal / enter[2]) ** 2
+            const closeEnter = (focal / enter[1]) ** 2,
+                closeExit = (focal / exit[1]) ** 2
+            const highEnter = (focal / enter[0]) ** 2,
+                highExit = (focal / exit[0]) ** 2
             for (let i = 0; i < soldiers.length; i++) {
                 const s = soldiers[i]!
                 const rig = rigs[s.owner][s.type],
                     height = rig.height
-                if (rig.id === -1 && requested && !hd) continue
                 center.set(s.x, visibility.baseY(i) + height / 2, s.y)
                 const distance = (ortho ? 1 : visibility.distanceSquared(center)) / (height * height)
+                if (!Number.isFinite(distance) || distance > limit2) continue
                 const last = previous.get(s) ?? 4
-                const limit = focal / (last <= 1 ? exit[1] : enter[1])
-                if (
-                    !Number.isFinite(distance) ||
-                    distance > limit * limit ||
-                    !visibility.onScreen(center, height) ||
-                    (visible && !visible(s))
-                )
-                    continue
-                if (rig.id === -1 && !requested) {
+                const eligible = detail && distance <= (last <= 1 ? closeExit : closeEnter)
+                const needsGuard = eligible && rig.id === -1 && !requested
+                const canDetail = eligible && (rig.id !== -1 || !!hd)
+                // Focus is at least one. Skip projection and visibility checks only
+                // when even a centred soldier cannot qualify for either list.
+                const range = ortho ? 1 : Math.max(16 * 16, distance * height * height)
+                const bias = last === 0 ? 0.9 : last === 1 ? 0.94 : 1
+                const best = range * bias
+                if (!needsGuard && best > contacts.cutoff && (!canDetail || best > details.cutoff)) continue
+                if (!visibility.onScreen(center, height) || (visible && !visible(s))) continue
+                if (needsGuard) {
                     requested = true
                     load(base)
                         .then((model) => {
@@ -222,33 +391,41 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
                             else hd = model
                         })
                         .catch((error) => console.warn('Guard HD unavailable. Using built-in guard LODs.', error))
-                    continue
                 }
-                const reach = focal / (last === 0 ? exit[0] : enter[0])
-                // Height determines eligibility. Rank by actual distance and screen
-                // position so a rank of tall mounts cannot monopolise the close slots.
-                const range = ortho ? 1 : Math.max(16 * 16, distance * height * height)
                 center.project(view.camera)
                 const focus = 1 + 5 * (center.x * center.x + center.y * center.y)
-                candidates.push({
-                    soldier: s,
-                    score: range * focus * (last === 0 ? 0.9 : last === 1 ? 0.94 : 1),
-                    high: distance <= reach * reach,
-                })
+                const score = range * focus * bias
+                contacts.offer(i, s.id, score, distance)
+                if (canDetail) details.offer(i, s.id, score, distance, distance <= (last === 0 ? highExit : highEnter))
             }
-            candidates.sort((a, b) => a.score - b.score || a.soldier.id - b.soldier.id)
+            // The first excluded contact controls the fade. Its rank is independent
+            // of mesh eligibility (including guards waiting for their HD asset).
+            const edge = contacts.cutoff
+            for (let i = 0; i < Math.min(contacts.count, contactLimit); i++) {
+                const c = contacts.entries[i]!
+                const weight = Math.min(1, (focal / Math.sqrt(c.distance) - enter[2]) / (exit[1] - enter[2]))
+                weights.set(soldiers[c.index]!, weight * Math.min(1, 4 * (1 - c.score / edge)))
+            }
             let high = 0
-            for (let i = 0; i < Math.min(candidates.length, GUARD_LOD.close); i++) {
-                const c = candidates[i]!
+            for (let i = 0; i < details.count; i++) {
+                const c = details.entries[i]!
                 const useHigh = c.high && high < GUARD_LOD.high
                 if (useHigh) high++
-                close.set(c.soldier, useHigh ? 0 : 1)
+                close.set(soldiers[c.index]!, useHigh ? 0 : 1)
             }
         },
-        write(s: Soldier, y: number, time: number, surface: Surface, visibility: Visibility, cast: boolean) {
-            const rig = rigs[s.owner][s.type],
-                height = rig.height
-            let level = close.get(s)
+        write(
+            s: Soldier,
+            y: number,
+            time: number,
+            surface: Surface,
+            visibility: Visibility,
+            cast: boolean,
+            shadowOnly = false,
+            rig = rigs[s.owner][s.type],
+        ) {
+            const height = rig.height
+            let level = overview ? 4 : close.get(s)
             if (level === undefined) {
                 const last = previous.get(s) ?? 4
                 center.set(s.x, y + height / 2, s.y)
@@ -257,29 +434,45 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
                 const line = focal / (last <= 3 ? exit[3] : enter[3])
                 level = !focal || distance <= field * field ? 2 : distance <= line * line ? 3 : 4
             }
-            previous.set(s, level)
+            // Absence is LOD 4. Clear prior detail only for submitted soldiers.
+            if (level !== 4) previous.set(s, level)
+            else if (previous.has(s)) previous.delete(s)
+            const seed = troopSeed(s.id)
             if (rig.id === -1) {
-                motion.sample(base.clips, s, time, surface, level < 4)
-                batch(level, cast, rig).write(s, y, motion)
+                motion.sample(base.clips, s, time, surface, level < 4, gaitOffset(seed))
+                if (level < 3 && !shadowOnly)
+                    guardContact.adjust(rig, s, time, surface, seed, motion, weights.get(s) ?? 0, cast)
+                batch(level, cast, rig).write(s, y, seed, motion, shadowOnly)
             } else {
-                movement.sample(rig, s, time, level < 4)
-                batch(level, cast, rig).write(s, y, movement)
+                movement.sample(rig, s, time, level < 4, gaitOffset(seed))
+                if (level < 3 && !shadowOnly)
+                    troopContact.adjust(rig, s, time, surface, seed, movement, weights.get(s) ?? 0, cast)
+                batch(level, cast, rig).write(s, y, seed, movement, shadowOnly)
             }
             return level
         },
         finish() {
             let bytes = 0,
+                shadowTriangles = 0,
+                shadowChanged = false,
                 changed = false
-            for (const stream of batches.values()) {
+            for (const stream of batches) {
                 const update = stream.finish()
                 bytes += update.bytes
                 changed ||= update.changed
+                shadowChanged ||= update.shadowChanged
+                shadowTriangles += update.shadowTriangles
             }
-            return { bytes, changed }
+            bytes += guardContact.bytes + troopContact.bytes
+            shadowChanged ||= guardContact.shadowChanged || troopContact.shadowChanged
+            guardContact.begin()
+            troopContact.begin()
+            return { bytes, changed, shadowChanged, shadowTriangles }
         },
         destroy() {
             destroyed = true
-            for (const stream of batches.values()) stream.dispose()
+            if (idle !== undefined) cancelIdleCallback(idle)
+            for (const stream of batches) stream.dispose()
             hd?.dispose()
             base.dispose()
             closeMaterial.dispose()

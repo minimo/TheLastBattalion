@@ -30,6 +30,7 @@ import { createPathOverlay } from './three/overlays'
 import { createFortCamp } from './three/fortCamp'
 import { createCastle } from './three/castle'
 import { COMPANY_BANNER_SCALE, createArmyRenderer } from './three/army'
+import type { ArmyView } from './three/armyVisibility'
 import { createConstructionRenderer } from './three/constructions'
 
 interface GameSceneOptions {
@@ -320,20 +321,15 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
     const revealAll = () => gameStore.isGameOver || gameStore.revealEnemies
     /** プレイヤーから部隊が見えるか。 */
     const squadShown = (squad: Squad) => squad.owner === 'player' || revealAll() || isSquadSeen(squad)
-    const armyFog = {
-        soldier: (s: Soldier) => {
-            const battle = gameStore.battle!
-            if (s.owner === 'player' || revealAll()) return true
-            return s.state === 'dead' ? isVisibleAt(battle.vision, 'player', s.x, s.y) : isSpotted(battle, s)
-        },
-        at: (x: number, y: number) => revealAll() || isVisibleAt(gameStore.battle!.vision, 'player', x, y),
-    }
+    const playerSees = (battle: Battle, s: Soldier) => s.owner === 'player'
+        || (s.state === 'dead' ? isVisibleAt(battle.vision, 'player', s.x, s.y) : isSpotted(battle, s))
+    const soldierShown = (s: Soldier) => revealAll() || playerSees(gameStore.battle!, s)
     const toggleReveal = (event: KeyboardEvent) => { if (event.key === 'v' && !event.repeat) gameStore.revealEnemies = !gameStore.revealEnemies }
     if (import.meta.dev) window.addEventListener('keydown', toggleReveal)
     const army = createArmyRenderer(scene)
     // ?guard=0 skips HD downloads. All distances use the new rig.
     const guardHD = new URLSearchParams(window.location.search).get('guard') !== '0'
-    const armyView = {
+    const armyView: ArmyView = {
         camera, light: sun, viewportHeight: canvasEl.clientHeight, unitDistance: settings.unitDistance,
         guardDetail: guardHD && quality !== 'low',
     }
@@ -617,7 +613,7 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
         let best: number | null = null, bestDistance = Infinity
         for (const squad of battle.squads) {
             const leader = battle.byId.get(squad.leaderId)
-            if (!leader || leader.state === 'dead' || !armyFog.soldier(leader)) continue
+            if (!leader || leader.state === 'dead' || !soldierShown(leader)) continue
             const [low, high] = bannerSpan(squad.type, heads.has(leader.id))
             const a = project(leader.x, leader.y, low), b = project(leader.x, leader.y, high)
             if (!a.visible || !b.visible) continue
@@ -648,7 +644,7 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
             battle.hash.forEachNear(point.x, point.y, bestDistance, s => {
                 const d = Math.hypot(s.x - point.x, s.y - point.y)
                 // 部隊を離れて逃げ出した兵は選べない。
-                if (d < bestDistance && s.squadId >= 0 && armyFog.soldier(s)) { bestDistance = d; best = s.squadId }
+                if (d < bestDistance && s.squadId >= 0 && soldierShown(s)) { bestDistance = d; best = s.squadId }
             })
         }
         // 中隊の小隊のユニットなら、その中隊を選ぶ。
@@ -820,7 +816,13 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
             const battle = gameStore.battle!
             // 雪原はもとから白いので積もらせない。
             snowCover.value = world.mapType !== 'snowfield' ? snowCoverOf(battle.weather.snow) : 0
-            visionShade.update(battle.vision.masks.player, battle.vision.version, delta, night, revealAll())
+            // 描画中は同じ戦闘と視界を使う。兵士・矢ごとのストア参照を避ける。
+            const revealed = revealAll()
+            const armyFog = revealed ? undefined : {
+                soldier: (s: Soldier) => playerSees(battle, s),
+                at: (x: number, y: number) => isVisibleAt(battle.vision, 'player', x, y),
+            }
+            visionShade.update(battle.vision.masks.player, battle.vision.version, delta, night, revealed)
             // 見えなくなった敵の部隊は選択を外す。
             const pickedSquad = input.selectedSquadId.value !== null ? battle.squadById.get(input.selectedSquadId.value) : undefined
             if (pickedSquad && !squadShown(pickedSquad)) input.selectSquad(null)
@@ -860,11 +862,11 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
                     && selectedCompany !== squad.companyId && !input.canSelectSquad(squad.id)
                 if (grouped || !squadShown(squad)) { hideLabel(visual.label); continue }
                 // 敵の人数・矢・疲れは分からない（戦闘が終われば公開する）。
-                const secret = squad.owner !== 'player' && !revealAll()
+                const secret = squad.owner !== 'player' && !revealed
                 // 隊長の背の幟の少し上に掲げる。隊長が決まる前（開戦前の部隊編成の間）は部隊の兵の中心の上。
                 const leader = battle.byId.get(squad.leaderId)
                 // 敵の隊長が隠れていれば、見えている兵のところに掲げる。
-                const at = leader && leader.state !== 'dead' && armyFog.soldier(leader) ? leader : secret && squad.lastSeen ? squad.lastSeen : membersCenter(battle.members.get(squad.id)) ?? squad.center
+                const at = leader && leader.state !== 'dead' && (!armyFog || armyFog.soldier(leader)) ? leader : secret && squad.lastSeen ? squad.lastSeen : membersCenter(battle.members.get(squad.id)) ?? squad.center
                 if (!placeLabel(visual.label, at.x, at.y, bannerSpan(squad.type, !!leader && heads.has(leader.id))[1] + 2)) continue
                 const count = secret ? '' : String(squad.count)
                 if (visual.count.textContent !== count) visual.count.textContent = count
@@ -894,11 +896,11 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
                 const shown = squads.find(squadShown)
                 if (!shown) { hideLabel(visual.label); continue }
                 // 敵の中隊の兵種と人数は分からない（戦闘が終われば公開する）。
-                const secret = company.owner !== 'player' && !revealAll()
+                const secret = company.owner !== 'player' && !revealed
                 // 中隊長の幟の上に掲げる（中隊長が決まる前は小隊の幟の真ん中の上）。敵の中隊長が隠れていれば、見えている小隊のところに掲げる。
                 const head = companyLeader(battle, company)
                 const seenAt = shown.lastSeen
-                const at = secret && !(head && armyFog.soldier(head)) && seenAt ? seenAt : companyPosition(battle, company)
+                const at = secret && !(head && playerSees(battle, head)) && seenAt ? seenAt : companyPosition(battle, company)
                 if (!placeLabel(visual.label, at.x, at.y, COMPANY_LABEL_HEIGHT)) continue
                 const types = new Set(squads.map(sq => sq.type))
                 const marks = TYPE_ORDER.filter(t => types.has(t)).map(t => TYPE_MARK[t]).join('')
@@ -917,7 +919,7 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
             companyLabels.forEach((v, id) => { if (!aliveCompanies.has(id)) { v.label.remove(); companyLabels.delete(id) } })
             if (profile) renderTimings.labelsMs = performance.now() - labelsStarted
             // 敵の建設物は、一度認識したものだけを描く。
-            const knownSites = revealAll() ? battle.constructions : battle.constructions.filter(site => isSiteKnown(site, 'player'))
+            const knownSites = revealed ? battle.constructions : battle.constructions.filter(site => isSiteKnown(site, 'player'))
             const sitesChanged = constructions.update(knownSites)
             if (fellingBattle !== battle) { world.regrowTrees(); fellingBattle = battle }
             for (const site of knownSites) world.fellTrees(felledCells(site))
@@ -929,10 +931,12 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
             constructions.preview(buildPlan)
             const ringed = new Set(input.selectedSquadId.value !== null ? [input.selectedSquadId.value] : selectedCompany !== null ? battle.companyById.get(selectedCompany)?.squadIds ?? [] : [])
             armyView.viewportHeight = canvasSize.y
+            // 完成した仮設橋の床は地形と別に変化する。完成・撤去のフレームから高さを取り直す。
+            armyView.surfaceKey = knownSites.some(site => site.kind === 'bridge' && site.complete) ? undefined : world.field
             army.update(battle.soldiers, battle.arrows, battle.spentArrows, surfaceAt, animationTime, battle.time, ringed, new Set(battle.squads.map(sq => sq.leaderId)), new Set(heads.keys()), armyView, armyFog, world.theme.water.frozen ? undefined : wadeAt)
             renderTimings.armyMs = army.stats.updateMs
             const moved = shadowSchedule.update(camera, sun, battle, gameStore.status, animationTime,
-                revealAll(), sitesChanged, army.stats.shadowSoldiers + battle.arrows.length, army.stats.matrixWrites + Number(army.stats.guardChanged))
+                revealed, sitesChanged, army.stats.shadowSoldiers + battle.arrows.length, army.stats.shadowChanged)
             if (moved) world.cullTrees?.(camera, SUN_OFFSET)
             updatePaths()
             updatePlacementOverlay()

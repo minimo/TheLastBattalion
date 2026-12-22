@@ -197,7 +197,9 @@ export function createHeightfield(grid: number[][], bases: Base[], mapType: MapT
         // Match the two triangles used by the terrain mesh exactly.
         return u + v <= 1 ? a + (b - a) * u + (c - a) * v : d + (c - d) * (1 - u) + (b - d) * (1 - v)
     }
-    const ramps: { x: number; y: number; alongY: boolean; direction: number; bankHeight: number }[] = []
+    // 坂は橋の端から隣の岸の中心まで。1マスに複数の橋が接する場合も残す。
+    type Ramp = { x: number; y: number; alongY: boolean; direction: number; bankHeight: number }
+    const rampsByBank = new Map<number, Ramp[]>()
     grid.forEach((row, j) => row.forEach((tile, i) => {
         if (tile !== TILE.BRIDGE) return
         const alongY = grid[j]?.[i - 1] === TILE.WATER || grid[j]?.[i + 1] === TILE.WATER
@@ -205,7 +207,10 @@ export function createHeightfield(grid: number[][], bases: Base[], mapType: MapT
             const gx = alongY ? i : i + direction, gy = alongY ? j + direction : j
             const neighbor = grid[gy]?.[gx]
             if (neighbor !== undefined && neighbor !== TILE.BRIDGE && neighbor !== TILE.WATER) {
+                const key = gy * n + gx
+                const ramps = rampsByBank.get(key) ?? []
                 ramps.push({ x: i * TILE_PX, y: j * TILE_PX, alongY, direction, bankHeight: heightAt(gx * TILE_PX, gy * TILE_PX) })
+                rampsByBank.set(key, ramps)
             }
         }
     }))
@@ -214,11 +219,15 @@ export function createHeightfield(grid: number[][], bases: Base[], mapType: MapT
         if (tile === TILE.BRIDGE) return BRIDGE_HEIGHT
         if (tile === TILE.WATER) return WATER_HEIGHT
         let h = Math.max(WATER_HEIGHT, heightAt(x, y))
+        if (!rampsByBank.size) return h
+        const ramps = rampsByBank.get(Math.round(y / TILE_PX) * n + Math.round(x / TILE_PX))
+        if (!ramps) return h
+        const half = TILE_PX / 2
         for (const ramp of ramps) {
             const along = (ramp.alongY ? y - ramp.y : x - ramp.x) * ramp.direction
             const across = Math.abs(ramp.alongY ? x - ramp.x : y - ramp.y)
-            if (along >= 8 && along <= 16 && across <= 7) {
-                h = Math.max(h, BRIDGE_HEIGHT + (ramp.bankHeight - BRIDGE_HEIGHT) * (along - 8) / 8)
+            if (along >= half && along <= TILE_PX && across <= half - 1) {
+                h = Math.max(h, BRIDGE_HEIGHT + (ramp.bankHeight - BRIDGE_HEIGHT) * (along - half) / half)
             }
         }
         return h

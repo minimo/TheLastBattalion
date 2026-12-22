@@ -1,5 +1,7 @@
 # 戦場の描画計測と軽量化
 
+最新のユニット計測は[U12の最終検証](unit-final-review.md)に収録した。標準・森林の全景と、全軍突撃から600秒までの[試行別データ](unit-final-review.csv)を確認できる。
+
 ## 計測手順
 
 開発サーバーを `npm run dev` で起動し、別のターミナルから次のコマンドを実行する。ブラウザ計測にはローカルの Google Chrome と Node から参照できる Playwright を使う。ゲーム本体に Playwright は不要。別の場所にインストール済みの場合は、その `node_modules` を `NODE_PATH` に指定する。
