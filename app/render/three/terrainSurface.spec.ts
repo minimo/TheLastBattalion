@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import { terrainIndices } from './terrainMesh'
 import { createGroundMaterial, createSurfaceDetail, createWaterMaterial } from './terrainSurface'
+import { createUndergrowth } from './undergrowth'
+import { createFloorDetail, forestTrail } from './forestFloor'
+import { FORT_DEPTH } from '../../game/fortLayout'
+import { TILE_PX } from '../../game/constants'
 import { MAP_THEME } from './mapTheme'
 import { grassDensity } from '../performance/lod'
 import { applySnowCover } from './snowCover'
@@ -45,13 +49,48 @@ describe('地形の詳細度', () => {
     })
 })
 
+describe('森の踏み跡と下草', () => {
+    it('東西どちらが自陣でも両端が正門に一致し、砦が一つなら道を作らない', () => {
+        const west = { x: 200, y: 400, kind: 'camp' } as const
+        const east = { x: 2800, y: 1200, kind: 'camp' } as const
+        const path = forestTrail([east, west])!
+        const gate = FORT_DEPTH * TILE_PX / 2
+        expect(path(west.x + gate)).toBe(west.y)
+        expect(path(east.x - gate)).toBe(east.y)
+        expect(forestTrail([west])).toBeUndefined()
+    })
+
+    it('道と敷地を避け、画質や視点を戻すと元の場所に生える', () => {
+        const cover = createUndergrowth(() => 24, x => x < 0, () => .3, () => 0)
+        const camera = new THREE.Vector3(10, 40, 0)
+        const grass = cover.group.children[0] as THREE.InstancedMesh
+        cover.update(camera, 1, 1)
+        const count = grass.count
+        expect(count).toBeGreaterThan(100)
+        const initial = grass.instanceMatrix.array.slice(0, 16 * count)
+        for (let i = 0; i < count; i++) {
+            if (initial[16 * i + 12]! < 0 || Math.abs(initial[16 * i + 14]!) < 5) throw new Error('敷地か道の上に草がある')
+        }
+        cover.update(camera, .65, .4)
+        expect(grass.count).toBeLessThan(count)
+        cover.update(new THREE.Vector3(600, 40, 0), 1, 1)
+        cover.update(new THREE.Vector3(10, 1000, 0), 1, 1)
+        expect(cover.group.visible).toBe(false)
+        cover.update(camera, 1, 1)
+        expect(grass.count).toBe(count)
+        expect(initial.every((v, i) => v === grass.instanceMatrix.array[i])).toBe(true)
+        cover.destroy()
+    })
+})
+
 describe('地表と水面の素材', () => {
     it('地面・川・氷が同じ模様を参照し、視界と積雪の処理を保つ', () => {
         const detail = createSurfaceDetail()
         expect(detail.wrapS).toBe(THREE.RepeatWrapping)
         expect(detail.wrapT).toBe(THREE.RepeatWrapping)
         expect(detail.generateMipmaps).toBe(true)
-        const soil = createGroundMaterial(detail)
+        const floor = createFloorDetail()
+        const soil = createGroundMaterial(detail, floor)
         applySnowCover(soil)
         const river = createWaterMaterial(MAP_THEME.standard.water, detail)
         const ice = createWaterMaterial(MAP_THEME.snowfield.water, detail)
@@ -67,6 +106,7 @@ describe('地表と水面の素材', () => {
             return shader
         }
         const ground = compile(soil, THREE.ShaderLib.lambert)
+        expect(ground.uniforms.floorDetail?.value).toBe(floor)
         expect(ground.fragmentShader).toContain('snowAmount')
         expect(ground.fragmentShader).toContain('texture2D(surfaceDetail')
         const water = compile(river.material, THREE.ShaderLib.standard)
@@ -77,7 +117,7 @@ describe('地表と水面の素材', () => {
         expect(frozen.fragmentShader).not.toContain('riverTime *')
         expect(ice.material.opacity).toBe(1)
         expect(ice.material.customProgramCacheKey()).not.toBe(river.material.customProgramCacheKey())
-        soil.dispose(); river.material.dispose(); ice.material.dispose(); detail.dispose(); shade.destroy()
+        floor.dispose(); soil.dispose(); river.material.dispose(); ice.material.dispose(); detail.dispose(); shade.destroy()
     })
 })
 

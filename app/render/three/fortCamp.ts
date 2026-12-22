@@ -48,7 +48,7 @@ export function createFortCamp(fort: Fort, kit: ModelKit) {
     const bone = material(0xe4dac0)
     const iron = kit.metal(0x5a5f62)
     const straw = material(0xc9ad62)
-    const dirt = track(createGroundMaterial(surfaces.detail, { color: human ? 0x76684d : 0x6b5c48, halfDepth: FORT_DEPTH * TILE_PX / 2 }))
+    const dirt = track(createGroundMaterial(surfaces.detail, surfaces.floor, { color: human ? 0x76684d : 0x6b5c48, halfDepth: FORT_DEPTH * TILE_PX / 2 }))
     applySurfaceSnow(dirt)
     const stone = surfaces.stone
     const tileRoof = human ? surfaces.stoneOf(0x855f47) : canvasAlt

@@ -5,12 +5,13 @@ import { createMulberry32, hashString } from '../../game/random'
 import { WORLD_SCALE as S } from '../../game/constants'
 import { TERRAIN_CENTER, createLandscape } from './landscape'
 import type { MapTheme } from './mapTheme'
+import { createUndergrowth } from './undergrowth'
 import { applySurfaceSnow, applyPlantSnow } from './snowCover'
 
 /** 岩に雪が積もる順番（枯れ木の中での高さと同じ尺度。根元 0 〜 梢 1）。 */
 const ROCK_SNOW_PLACE = .6
 
-export function createScenery(grid: number[][], reserved: (x: number, y: number) => boolean, landscape: ReturnType<typeof createLandscape>, heightAt: (x: number, y: number) => number, theme: MapTheme) {
+export function createScenery(grid: number[][], reserved: (x: number, y: number) => boolean, landscape: ReturnType<typeof createLandscape>, heightAt: (x: number, y: number) => number, theme: MapTheme, trail?: (x: number) => number) {
     const random = createMulberry32(hashString(JSON.stringify(grid)) ^ 7834)
     const trees: { x: number; z: number; h: number; scale: number }[] = []
     const rocks: { x: number; y: number; h: number; size: number }[] = []
@@ -29,7 +30,7 @@ export function createScenery(grid: number[][], reserved: (x: number, y: number)
         if (h > theme.rocks.above && patch < -.3 && rocks.length < theme.rocks.count * area) rocks.push({ x, y, h, size: (outside > 100 ? 5 : 1.8) + random() * (outside > 100 ? 12 : 3) })
         if (h < 100 && outside < 350 * S && grass.length < theme.grass.count * area) {
             const size = .6 + random() * 1.2
-            grass.push({ x, y, h, size: size * (.82 + patch * .42) })
+            if (!trail || Math.abs(y - trail(x)) > 6) grass.push({ x, y, h, size: size * (.82 + patch * .42) })
         }
     }
     const group = new THREE.Group()
@@ -88,6 +89,9 @@ export function createScenery(grid: number[][], reserved: (x: number, y: number)
         dummy.updateMatrix(); mesh.setMatrixAt(index, dummy.matrix)
         mesh.setColorAt(index, color.setHSL(theme.rocks.hue, theme.rocks.saturation, theme.rocks.lightness + random() * .25))
     })
+    const nearGrass = theme.trees.style === 'woodland' || theme.trees.style === 'broadleaf'
+        ? createUndergrowth(heightAt, reserved, landscape.noise, trail) : undefined
+    if (nearGrass) group.add(nearGrass.group)
     const grassGeometry = new THREE.BufferGeometry()
     grassGeometry.setAttribute('position', new THREE.Float32BufferAttribute([-.34, -.12, 0, -.48, 2, .25, .26, -.12, 0, 0, -.12, -.32, .54, 1.42, -.32, 0, -.12, .32], 3))
     const root = [.36, .43, .28]
@@ -98,7 +102,7 @@ export function createScenery(grid: number[][], reserved: (x: number, y: number)
     applyPlantSnow(grassMaterial, 0, 2)
     const grassMesh = new THREE.InstancedMesh(grassGeometry, grassMaterial, grass.length)
     grass.forEach((g, i) => {
-        dummy.position.set(g.x, g.h, g.y); dummy.rotation.set(0, random() * 6, 0); dummy.scale.setScalar(g.size)
+        dummy.position.set(g.x, g.h, g.y); dummy.rotation.set(0, random() * 6, 0); dummy.scale.setScalar(nearGrass ? g.size * .54 : g.size)
         dummy.updateMatrix(); grassMesh.setMatrixAt(i, dummy.matrix)
     })
     // 最大本数で境界を確定し、画質を上げた後も正しく画面内判定する。
@@ -106,6 +110,7 @@ export function createScenery(grid: number[][], reserved: (x: number, y: number)
     group.add(grassMesh)
     return { group, trees,
         update(camera: THREE.Vector3, scale: number, density: number) {
+            nearGrass?.update(camera, scale, density)
             grassMesh.count = Math.floor(grass.length * grassDensity(camera.y, scale, density))
             grassMesh.visible = grassMesh.count > 0
             for (const { mesh, box } of rockMeshes) {
@@ -113,6 +118,7 @@ export function createScenery(grid: number[][], reserved: (x: number, y: number)
             }
         },
         destroy() {
+            nearGrass?.destroy()
             rockMeshes.forEach(({ mesh }) => mesh.dispose())
             near.dispose(); far.dispose(); rockMaterial.dispose()
             grassMesh.dispose(); grassGeometry.dispose(); grassMaterial.dispose()

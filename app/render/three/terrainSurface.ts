@@ -47,17 +47,19 @@ export function createSurfaceDetail() {
 }
 
 /** 既存の面の座標から模様を引く。戦場の区画・詳細度の境界でも位置がずれない。 */
-export function createGroundMaterial(detail: THREE.Texture, camp?: { color: number; halfDepth: number }) {
+export function createGroundMaterial(detail: THREE.Texture, floor: THREE.Texture, camp?: { color: number; halfDepth: number }) {
     const material = new THREE.MeshLambertMaterial({ vertexColors: !camp, color: camp?.color ?? 0xffffff })
     material.customProgramCacheKey = () => camp ? 'camp-soil' : 'terrain-soil'
     material.onBeforeCompile = shader => {
         shader.uniforms.surfaceDetail = { value: detail }
+        shader.uniforms.floorDetail = { value: floor }
         if (camp) shader.uniforms.campFront = { value: camp.halfDepth }
-        shader.vertexShader = 'varying vec4 vSoil;\n' + shader.vertexShader.replace('#include <begin_vertex>', `
+        shader.vertexShader = (camp ? '' : 'attribute vec3 cover; varying vec3 vCover;\n') + 'varying vec4 vSoil;\n' + shader.vertexShader.replace('#include <begin_vertex>', `
             #include <begin_vertex>
-            vSoil = vec4(position, normal.y);`)
-        shader.fragmentShader = 'varying vec4 vSoil; uniform sampler2D surfaceDetail;\n'
-            + (camp ? 'uniform float campFront;\n' : '')
+            vSoil = vec4(position, normal.y);
+            ${camp ? '' : 'vCover = cover;'}`)
+        shader.fragmentShader = 'varying vec4 vSoil; uniform sampler2D surfaceDetail, floorDetail;\n'
+            + (camp ? 'uniform float campFront;\n' : 'varying vec3 vCover;\n')
             + shader.fragmentShader.replace('#include <map_fragment>', `
                 vec2 soilXZ = vSoil.xz;
                 vec4 grains = texture2D(surfaceDetail, soilXZ / 78.0);
@@ -65,6 +67,13 @@ export function createGroundMaterial(detail: THREE.Texture, camp?: { color: numb
                 vec4 patches = texture2D(surfaceDetail, (broadUV + vec2(.37, -.52) * vSoil.y) / 337.0);
                 float soil = grains.r - .5 + (patches.r - .5) * .72;
                 vec2 slope = grains.ba - .5;
+                // 小石と落ち葉は近距離でだけ見える。緩い歪みで繰り返しを崩す。
+                vec2 floorUV = (soilXZ + .64 * patches.r + .36 * grains.r) / 16.;
+                vec4 grit = texture2D(floorDetail, floorUV);
+                ${camp ? '' : 'grit = mix(vec4(.47, 0., .5, .5), grit, vCover.x);'}
+                vec4 clods = texture2D(surfaceDetail, broadUV / 13.);
+                float crumb = grit.r - .47 + .46 * (clods.r - .5);
+                float warmth = grit.g;
                 ${camp ? `
                 // 正門から続く轍。地表のむらで輪郭を崩し、門外は草地へなじませる。
                 float lane = abs(soilXZ.y + 5.0 * (patches.r - .5) + soil);
@@ -76,12 +85,23 @@ export function createGroundMaterial(detail: THREE.Texture, camp?: { color: numb
                 float verge = smoothstep(.0, .98, edge) * smoothstep(-4., 7., outside);
                 diffuseColor.rgb *= mix(vec3(1.0), vec3(.35, .68, .41), verge * (1.0 - worn));
                 diffuseColor.rgb *= .83 + soil * .82 + .15 * worn - rut * .25 + (grains.g - .5) * .22;
-                slope *= .34;` : `
+                slope *= .34;
+                warmth *= .54;` : `
                 float rock = max(1.0 - smoothstep(.67, .94, vSoil.w), smoothstep(90.0, 270.0, vSoil.y));
                 float wet = 1.0 - smoothstep(.15, 3.8, vSoil.y + soil * 2.0);
                 diffuseColor.rgb *= .47 + soil * .32 + (grains.g + patches.g - 1.0) * (.07 + .24 * rock);
                 diffuseColor.rgb *= mix(vec3(1.), vec3(.56, .65, .7), wet);
-                slope *= .28 + rock * .53;`}
+                slope *= .28 + rock * .53;
+                float meadow = vCover.x * (1. - rock) * (1. - wet);
+                // この後に地形ごとの頂点色が乗るので、土は草地に対する倍率で指定する。
+                float track = (1. - smoothstep(3., 7., abs(vCover.z * 32.) + (1. - vCover.y) * 64. + 4. * soil + 1.7 * crumb)) * meadow;
+                float bare = smoothstep(-.06, .21, soil + .31 * crumb + .36 * (clods.r - .5)) * meadow;
+                vec3 earth = vec3(.66, .30, .32) * (1. + .87 * soil);
+                diffuseColor.rgb = mix(diffuseColor.rgb, earth, max(track, bare * .61));
+                warmth *= meadow * (1. - .72 * track);`}
+                diffuseColor.rgb *= max(.26, 1. + 1.32 * crumb + .19 * (clods.g - .5));
+                diffuseColor.rgb *= mix(vec3(1.), vec3(1.53, .91, .55), warmth);
+                slope += .63 * (grit.ba - .5) + .28 * (clods.ba - .5);
             `).replace('#include <normal_fragment_maps>', `
                 normal = normalize(normal + mat3(viewMatrix) * vec3(slope.x, 0., slope.y));`)
     }

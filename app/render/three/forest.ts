@@ -1,10 +1,12 @@
 import * as THREE from 'three'
 import { createTreeCulling } from '../performance/shadows'
 import { detailLevel, LOD } from '../performance/lod'
+import { connectCrowns, connectTrunks, treeDetailUpdater, type Crown } from './treeLod'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { ModelKit } from './models'
 import type { MapTheme } from './mapTheme'
 import { applyBranchSnow, applyPlantSnow } from './snowCover'
+import { drawSpray, drawWoodlandCrown } from './treeSurface'
 import { TILE_PX } from '../../game/constants'
 import type { FortCell } from '../../types/game'
 
@@ -72,39 +74,43 @@ function drawSnowClumps(ctx: CanvasRenderingContext2D) {
 }
 
 /** 葉のついた小枝の絵。根元が絵の下端にある。snowy は葉の代わりに積もった雪の塊を描く。 */
-function createLeafMap(snowy = false) {
+function createLeafMap(kind: 'broadleaf' | 'woodland' | 'snowy' | 'pine' = 'broadleaf') {
     const canvas = document.createElement('canvas')
-    canvas.width = canvas.height = 128
+    canvas.width = canvas.height = kind === 'snowy' ? 128 : 512
     const ctx = canvas.getContext('2d')!
-    if (snowy) drawSnowClumps(ctx)
-    else {
-        // 枝の内側は青緑、外側の新葉は黄緑。左右の葉をずらして根元を小枝につなぐ。
-        const shades = ['#708854', '#83965e', '#809965', '#93a966', '#95ad70', '#acbf75', '#bac986']
-        ctx.strokeStyle = '#6b7548'; ctx.lineWidth = 2
-        ctx.beginPath(); ctx.moveTo(64, 127); ctx.lineTo(64, 12); ctx.stroke()
-        for (let i = 0; i < shades.length; i++) for (const side of [-1, 1]) {
-            const y = 111 - i * 14 + side * (2 + Math.sin(i * 2))
-            const angle = side * (.9 - i * .062 + .08 * Math.sin(i + side))
-            const x = 64 + side * (11 - i * .85)
-            ctx.strokeStyle = '#74804b'; ctx.lineWidth = 1.6
-            ctx.beginPath(); ctx.moveTo(64, y + 9); ctx.lineTo(x, y); ctx.stroke()
-            ctx.save(); ctx.translate(x, y); ctx.rotate(angle)
-            ctx.fillStyle = shades[i]!
-            ctx.beginPath(); ctx.ellipse(0, -5, 8.7 - i * .45, 17 - i * .65, 0, 0, Math.PI * 2); ctx.fill()
-            ctx.strokeStyle = '#c1c899'; ctx.lineWidth = .7; ctx.beginPath(); ctx.moveTo(0, 7); ctx.lineTo(0, -18 + i * .65); ctx.stroke()
-            ctx.restore()
-        }
-    }
+    if (kind === 'snowy') drawSnowClumps(ctx)
+    else if (kind === 'woodland') drawWoodlandCrown(ctx)
+    else drawSpray(ctx, kind === 'pine')
     const leafMap = new THREE.CanvasTexture(canvas)
     leafMap.colorSpace = THREE.SRGBColorSpace
     leafMap.anisotropy = 4
     return leafMap
 }
 
+/** カメラを枝の中に入れたとき、ほぼ真横から見た葉の板が画面を横切るのを防ぐ。 */
+function softenCloseLeaves(material: THREE.Material, kind: 'broadleaf' | 'woodland' | 'pine' = 'broadleaf') {
+    material.customProgramCacheKey = () => `leaves:${kind}`
+    material.onBeforeCompile = shader => {
+        shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', `
+            // 光源用に丸めた法線と区別して、実際の面を横から見る角度を求める。
+            vec3 leafFace = normalize(cross(dFdx(vViewPosition), dFdy(vViewPosition)));
+            float facing = abs(dot(leafFace, normalize(vViewPosition)));
+            float edgeFade = 19. * (1. - smoothstep(.10, .42, facing));
+            diffuseColor.a *= smoothstep(9. + edgeFade, 16. + edgeFade, 1. / gl_FragCoord.w);
+            #include <alphatest_fragment>`)
+        // 樹冠の外向きに整えた法線は裏から見ても反転させず、葉裏だけを少し暗くする。
+        if (kind !== 'broadleaf') shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>', `
+            #include <normal_fragment_begin>
+            normal *= faceDirection;
+            if (!gl_FrontFacing) diffuseColor.rgb *= ${kind === 'pine' ? '.54' : '.78'};
+        `)
+    }
+}
+
 // 林のまとまりごとに緑の色調を変え、同じ場所では遠近を問わず同じ色にする。
 function foliageColor(color: THREE.Color, x: number, z: number, tree: number) {
     const grove = Math.sin(x * .019 + Math.sin(z * .023)) * Math.cos(z * .031)
-    return color.setHSL(.23 + .055 * grove + .02 * Math.sin(tree), .25, .54 - .08 * grove + .09 * Math.sin(tree * 2.8))
+    return color.setHSL(.235 + .066 * grove + .036 * Math.sin(tree), .26, .51 - .08 * grove + .105 * Math.sin(tree * 2.8))
 }
 
 /**
@@ -135,17 +141,12 @@ const WOODLAND = {
     leaf: { width: 13, length: 10 },
 }
 
-/**
- * 木の細かさの段階。遠い段階ほど枝と葉を省き、残した葉を大きくして茂り方を保つ。
- * boughCount / tipCount: 幹の周囲と先端の房の数 / trunkSides: 幹の角の数
- * shadowEvery: 影に描く葉の板を何枚おきに残すか。0 なら葉を間引かない（幹は影を落とさない）。
- * いちばん遠い段階は戦場を見渡す視点ですべての木に使われるので、三角形と描画の回数を切り詰める。
- */
+// 太枝と梢は全段階で同じ番号を使う。最遠景は影の枚数を減らし、輪郭に必要な房を残す。
 const WOODLAND_LEVELS = [
-    { boughs: true, twigs: true, sideLeaves: true, twigLeaves: true, leafScale: 1, boughCount: 8, tipCount: 4, trunkSides: 5, shadowEvery: 3 },
-    { boughs: true, twigs: false, sideLeaves: false, twigLeaves: true, leafScale: 1.2, boughCount: 8, tipCount: 4, trunkSides: 5, shadowEvery: 3 },
-    { boughs: false, twigs: false, sideLeaves: false, twigLeaves: false, leafScale: 1.6, boughCount: 8, tipCount: 4, trunkSides: 5, shadowEvery: 2 },
-    { boughs: false, twigs: false, sideLeaves: false, twigLeaves: false, leafScale: 2.3, boughCount: 5, tipCount: 1, trunkSides: 3, shadowEvery: 0 },
+    { boughs: true, twigs: true, twigLeaves: true, width: 1, tips: 4, trunkSides: 5, shadowEvery: 3 },
+    { boughs: true, twigs: false, twigLeaves: true, width: 1.18, tips: 4, trunkSides: 5, shadowEvery: 3 },
+    { boughs: false, twigs: false, twigLeaves: false, width: 1.58, tips: 4, trunkSides: 5, shadowEvery: 2 },
+    { boughs: false, twigs: false, twigLeaves: false, width: 1.83, tips: 1, trunkSides: 3, shadowEvery: 3 },
 ]
 const TREE_CHUNK = 320
 
@@ -163,22 +164,12 @@ function treeBounds(shapes: THREE.BufferGeometry[]) {
     const point = new THREE.Vector3()
     return (box: THREE.Box3, tree: THREE.Object3D) => {
         const { x, y, z } = tree.position
-        const r = radius * tree.scale.x
-        box.expandByPoint(point.set(x - r, y + low * tree.scale.y, z - r))
-        box.expandByPoint(point.set(x + r, y + high * tree.scale.y, z + r))
-    }
-}
-
-function treeDetailUpdater(group: THREE.Group, chunks: { box: THREE.Box3; views: THREE.Group[]; level: number }[],
-    policy: typeof LOD.woodland | typeof LOD.broadleaf) {
-    return (camera: THREE.Vector3, scale: number) => {
-        for (const chunk of chunks) {
-            const level = detailLevel(policy, chunk.box.distanceToPoint(camera), chunk.level, scale)
-            if (level === chunk.level) continue
-            group.remove(chunk.views[chunk.level]!)
-            group.add(chunk.views[level]!)
-            chunk.level = level
-        }
+        // 傾いた幹の中心軸をインスタンス行列から取り、横幅と奥行きの大きい方で囲う。
+        const e = tree.matrix.elements, dx = e[4]!, dy = e[5]!, dz = e[6]!
+        const r = radius * Math.max(tree.scale.x, tree.scale.z)
+        const rise = radius * Math.hypot(e[1]!, e[9]!)
+        box.expandByPoint(point.set(x + Math.min(dx * low, dx * high) - r, y + low * dy - rise, z + Math.min(dz * low, dz * high) - r))
+        box.expandByPoint(point.set(x + Math.max(dx * low, dx * high) + r, y + high * dy + rise, z + Math.max(dz * low, dz * high) + r))
     }
 }
 
@@ -187,8 +178,8 @@ function leafPlate(width: number, length: number, snowy: boolean, bent = false) 
     const geometry = new THREE.PlaneGeometry(width, length, 1, bent ? 2 : 1)
     const uv = geometry.getAttribute('uv'), position = geometry.getAttribute('position')
     for (let i = 0; i < uv.count; i++) {
-        const t = uv.getY(i), half = snowy ? 23 : 33 - 11 * t
-        const u = .5 + (uv.getX(i) - .5) * half / 64, v = t * 120 / 128
+        const t = uv.getY(i), half = snowy ? 23 : 34 - 9 * t
+        const u = .5 + (uv.getX(i) - .5) * half / 64, v = t * (snowy ? 120 : 126) / 128
         uv.setXY(i, u, v)
         const y = (v - .5) * length
         position.setXYZ(i, (u - .5) * width, y, bent ? Math.abs(y) * .18 : 0)
@@ -197,17 +188,23 @@ function leafPlate(width: number, length: number, snowy: boolean, bent = false) 
 }
 
 /** 樹冠の下は暗く、梢ほど日が当たる。共有形状に焼き込み、木ごとの色と乗算する。 */
-function shadeCrown(geometry: THREE.BufferGeometry) {
+function shadeCrown(geometry: THREE.BufferGeometry, woodland: boolean) {
     const pos = geometry.getAttribute('position'), normal = geometry.getAttribute('normal'), uv = geometry.getAttribute('uv')
     const tint = new THREE.Uint8BufferAttribute(new Uint8Array(pos.count * 3), 3, true)
     const normals = new THREE.Int16BufferAttribute(new Int16Array(pos.count * 3), 3, true)
     const coords = new THREE.Uint16BufferAttribute(new Uint16Array(pos.count * 2), 2, true)
     geometry.computeBoundingBox()
     const { min, max } = geometry.boundingBox!
+    const outward = new THREE.Vector3(), local = new THREE.Vector3()
     for (let i = 0; i < pos.count; i++) {
         const t = (pos.getY(i) - min.y) / (max.y - min.y)
         tint.setXYZ(i, .58 + .42 * t, .66 + .34 * t, .76 + .17 * t)
-        normals.setXYZ(i, normal.getX(i), normal.getY(i), normal.getZ(i))
+        if (woodland) {
+            // 一枚の面全体が同じ明るさにならないよう、樹冠の丸みに沿って光を受ける。
+            outward.set(pos.getX(i), pos.getY(i) - 13, pos.getZ(i)).normalize()
+            outward.multiplyScalar(.78).addScaledVector(local.fromBufferAttribute(normal, i), .22).normalize()
+            normals.setXYZ(i, outward.x, outward.y, outward.z)
+        } else normals.setXYZ(i, normal.getX(i), normal.getY(i), normal.getZ(i))
         coords.setXY(i, uv.getX(i), uv.getY(i))
     }
     geometry.setAttribute('color', tint)
@@ -215,13 +212,23 @@ function shadeCrown(geometry: THREE.BufferGeometry) {
     geometry.setAttribute('uv', coords)
 }
 
-/** 影に残す葉を先頭に集める。通常描画では全枚を描画し、影用メッシュの追加を避ける。 */
-function mergeLeaves(plates: THREE.BufferGeometry[], every: number) {
-    const first = plates.filter((_, i) => i % every === 0)
-    const geometry = mergeGeometries([...first, ...plates.filter((_, i) => i % every !== 0)])!
-    shadeCrown(geometry)
-    const shadowCount = first.length * plates[0]!.index!.count
-    return { geometry, shadowCount }
+/** 房の番号と結合後の頂点・三角形の位置を対応付ける。 */
+function mergeLeaves(parts: Map<number, THREE.BufferGeometry>, every: number, woodland = false): Crown {
+    const ordered = [...parts]
+    const plates: Crown['plates'] = new Map()
+    let offset = 0, index = 0
+    for (const [id, geometry] of ordered) {
+        const count = geometry.getAttribute('position').count
+        const size = geometry.index!.count
+        plates.set(id, { first: offset, count, index, size })
+        offset += count
+        index += size
+    }
+    const geometry = mergeGeometries(ordered.map(([, part]) => part))!
+    shadeCrown(geometry, woodland)
+    const shadows = Math.ceil(parts.size / every)
+    parts.forEach(part => part.dispose())
+    return { geometry, shadows, shadowCount: 0, plates }
 }
 
 function castTreeShadow(mesh: THREE.InstancedMesh, count: number) {
@@ -234,66 +241,151 @@ function castTreeShadow(mesh: THREE.InstancedMesh, count: number) {
     mesh.onAfterShadow = () => geometry.setDrawRange(0, Infinity)
 }
 
+/** 幹の裾を広げ、張り出す根の間にくぼみを作る。上半分の枝の付け根は元の位置に保つ。 */
+function rootedTrunk(base: number, top: number, height: number, sides: number) {
+    // 急な斜面の谷側にも根を埋める。木の背丈によらず半径を基準にする。
+    const buried = 4.4 * base / height
+    const g = new THREE.CylinderGeometry(top, base, height, sides, 2, true)
+    const p = g.getAttribute('position'), uv = g.getAttribute('uv')
+    for (let i = 0; i < p.count; i++) {
+        const row = Math.floor(i / (sides + 1))
+        const y = [1, .105, -buried][row]!
+        const angle = uv.getX(i) * Math.PI * 2
+        const root = .5 + .5 * Math.cos(angle * 4 + .2)
+        const radius = (base + (top - base) * Math.max(y, 0)) * (row === 2 ? 1.4 + 1.64 * root : row === 1 ? 1.03 + .26 * root : 1)
+        p.setXYZ(i, Math.sin(angle) * radius + (row === 1 ? base * .18 : 0), y * height, Math.cos(angle) * radius)
+        uv.setY(i, Math.max(y, -.03) + .03 * (1 - y))
+    }
+    g.computeVertexNormals()
+    return g
+}
+
+// 下枝、左右に張り出す中段、梢の順で輪郭を作る。遠い段階の枝をすべて近い段階にも含める。
+const pineOutline = [0, 1, 2, 4, 11, 13, 17, 22, 24, 26, 31, 35, 37, 42]
+const pineFar = [...pineOutline, 7, 9, 15, 20, 27, 33, 39, 41]
+const pineMiddle = [...pineFar, 3, 5, 6, 8, 10, 16, 18, 21, 28, 29, 38, 43]
+const PINE_BRANCHES = [Array.from({ length: 44 }, (_, i) => i), pineMiddle, pineFar, pineOutline]
+
+/** 常緑樹。下の枝は羽のように左右へ広がって垂れ、上ほど枝の間隔を詰めて梢を立てる。 */
+function buildPine(level: number) {
+    // 幹の下から上までの44本を基準に、向きと高さが偏らないよう段階的に間引く。
+    const plates = new Map<number, THREE.BufferGeometry>()
+    let wood: THREE.BufferGeometry = level === 0 ? rootedTrunk(.88, .06, 32, 7)
+        : new THREE.ConeGeometry(.9, 32, level === 3 ? 3 : 5, 1, true).translate(0, 16, 0)
+    const woodShadowCount = level === 3 ? 0 : wood.index!.count
+    for (const i of PINE_BRANCHES[level]!) {
+        const t = i / 43, a = i * 2.4 + .35 * Math.sin(5.23 * i)
+        const span = 1 - .51 * t - .18 * t ** 4, length = (10.8 + 1.35 * Math.sin(i * 3.77)) * span
+        const width = [19, 22, 29, 39][level]! * (1 - .38 * t - .37 * t ** 6)
+        // 近景では中央の軸を残し、左右の小枝を下に折る。中心線は必ず幹から出る。
+        const folded = level === 0 && i < 16
+        const branch = new THREE.PlaneGeometry(width, length, folded ? 2 : 1, 1)
+        const p = branch.getAttribute('position'), uv = branch.getAttribute('uv')
+        for (let k = 0; k < p.count; k++) {
+            const v = uv.getY(k), u = (uv.getX(k) - .5) * (.54 - .22 * v)
+            const drop = folded ? Math.abs(u) * width * (.32 + .12 * Math.sin(i)) : 0
+            p.setXYZ(k, u * width, v * length, -drop)
+            uv.setXY(k, .5 + u, v)
+        }
+        branch.rotateY(.68 * Math.cos(a * 4))
+        branch.rotateX(-Math.PI / 2 - .42 + .64 * t + 1.14 * t ** 5 + .43 * Math.sin(i * 3.52))
+        branch.rotateY(a)
+        branch.translate(0, 6.4 + 23.4 * t + Math.sin(a * 3) * .49, 0)
+        branch.computeVertexNormals()
+        plates.set(i, branch)
+    }
+    if (level === 0) {
+        const limbs = [wood]
+        for (let i = 0; i < 8; i++) {
+            const length = 3 + 2 * Math.sin(i * 4.1)
+            const branch = new THREE.ConeGeometry(.16, length, 3, 1, true).translate(0, length / 2, 0)
+            branch.rotateX(1.8 + .2 * Math.cos(i)).rotateY(i * 2.4).translate(0, 4.2 + i * .94, 0)
+            limbs.push(branch)
+        }
+        wood = mergeGeometries(limbs)!
+        limbs.forEach(limb => limb.dispose())
+    }
+    const crown = mergeLeaves(plates, level === 0 ? 4 : level === 1 ? 3 : 5)
+    return { woodGeometry: wood, crown, woodShadowCount }
+}
+
 /**
  * 森林の木の形を1本ぶん作る。幹から太枝、太枝から小枝が分かれ、葉の板は根元を枝につけて枝先の向きへ伸ばす。
  * 三角形を増やさないよう、枝は先細りの三角錐にする。
  */
 function buildWoodlandTree(detail: typeof WOODLAND_LEVELS[number], snowy: boolean) {
     const { trunk, bough, twig, leaf } = WOODLAND
-    const { boughCount, tipCount } = detail
+    const boughCount = snowy ? 8 : 7
     const up = new THREE.Vector3(0, 1, 0)
-    const wood: THREE.BufferGeometry[] = [], fineTwigs: THREE.BufferGeometry[] = [], plates: THREE.BufferGeometry[] = []
+    const wood: THREE.BufferGeometry[] = [], fineTwigs: THREE.BufferGeometry[] = [], plates = new Map<number, THREE.BufferGeometry>()
     const limb = (parts: THREE.BufferGeometry[], start: THREE.Vector3, direction: THREE.Vector3, length: number, base: number, tip = 0, sides = 3) => {
         const geometry = new THREE.CylinderGeometry(tip, base, length, sides, 1, true).translate(0, length / 2, 0)
         geometry.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(up, direction)).translate(start.x, start.y, start.z)
         parts.push(geometry)
     }
     /** 根元を base に置いた葉の板。空へ面を向け、向きに合わせて少しひねる。 */
-    const plate = (base: THREE.Vector3, direction: THREE.Vector3, roll: number) => {
-        const length = leaf.length * Math.sqrt(detail.leafScale)
-        const geometry = leafPlate(leaf.width * detail.leafScale, length, snowy).translate(0, length / 2, 0)
-        const along = direction.clone().normalize()
+    const plate = (id: number, base: THREE.Vector3, direction: THREE.Vector3, roll: number, root = base) => {
+        const phase = id * 4.71 + roll
+        const length = snowy ? leaf.length : 8.6 + 1.25 * Math.sin(phase)
+        // 太枝や小枝を省く時も先端を動かさず、付け根だけを幹・太枝まで延長する。
+        const along = direction.clone().normalize().multiplyScalar(length).add(base).sub(root)
+        const reach = along.length()
+        along.normalize()
+        const geometry = snowy ? leafPlate(leaf.width * detail.width, reach, true)
+            : new THREE.PlaneGeometry((9.3 + Math.cos(phase)) * detail.width, reach)
+        geometry.translate(0, reach / 2, 0)
         const face = up.clone().addScaledVector(along, -up.dot(along)).normalize().applyAxisAngle(along, roll)
         const side = along.clone().cross(face)
-        geometry.applyMatrix4(new THREE.Matrix4().makeBasis(side, along, face).setPosition(base))
-        plates.push(geometry)
+        geometry.applyMatrix4(new THREE.Matrix4().makeBasis(side, along, face).setPosition(root))
+        plates.set(id, geometry)
     }
     /** 水平に turn だけ振り、rise だけ起こした向き。 */
     const turned = (direction: THREE.Vector3, turn: number, rise: number) => direction.clone().applyAxisAngle(up, turn).setY(direction.y + rise).normalize()
 
-    limb(wood, new THREE.Vector3(), up, trunk.height, trunk.base, detail.boughs ? trunk.top : 0, detail.trunkSides)
+    if (detail.twigs && !snowy) wood.push(rootedTrunk(trunk.base, trunk.top, trunk.height, 7))
+    else limb(wood, new THREE.Vector3(), up, trunk.height, trunk.base, detail.boughs ? trunk.top : 0, detail.trunkSides)
     for (let b = 0; b < boughCount; b++) {
-        const t = b / (boughCount - 1), angle = b * 2.399963
+        const t = b / (boughCount - 1), angle = b * 2.399963 + (snowy ? 0 : .27 * Math.sin(b * 7.51))
         const elevation = (bough.flattest + (bough.steepest - bough.flattest) * t) * Math.PI / 180
         const direction = new THREE.Vector3(Math.cos(angle) * Math.cos(elevation), Math.sin(elevation), Math.sin(angle) * Math.cos(elevation))
-        const start = new THREE.Vector3(0, bough.lowest + (bough.highest - bough.lowest) * t, 0)
-        const length = bough.longest + (bough.shortest - bough.longest) * t
+        const lowest = snowy ? bough.lowest : 10.5
+        const start = new THREE.Vector3(0, lowest + (bough.highest - lowest) * t, 0)
+        const length = bough.longest + (bough.shortest - bough.longest) * t + (snowy ? 0 : 1.5 * Math.sin(3.5 * t))
         if (detail.boughs) limb(wood, start, direction, length, bough.base + (bough.tip - bough.base) * t)
-        // 太枝を省く遠景では、葉の根元を幹まで伸ばし、葉だけが浮かないようにする。
-        const base = detail.boughs ? start.clone().addScaledVector(direction, length * .95) : start
-        plate(base, turned(direction, 0, detail.boughs ? -.25 : -.09), Math.cos(b * 2.7) * .65)
-        if (!detail.twigLeaves) continue
+        const base = start.clone().addScaledVector(direction, length * .95)
+        const rise = snowy ? -.25 : .09 + .24 * Math.sin(b * 3.6)
+        plate(b * 5, base, turned(direction, 0, rise), Math.cos(b * 2.7) * .65, detail.boughs ? base : start)
+        // 下に垂れる枝は、遠景でも樹冠の下端の輪郭に残す。
+        if (!detail.twigLeaves && (snowy || b !== 0)) continue
         for (const side of [-1, 1]) {
             const twigStart = start.clone().addScaledVector(direction, length * (side < 0 ? .5 : .72))
             const twigDirection = turned(direction, side * twig.spread, .05)
             const twigLength = twig.longest + (twig.shortest - twig.longest) * t
-            if (detail.twigs) limb(fineTwigs, twigStart, twigDirection, twigLength, twig.base)
-            const twigBase = detail.twigs ? twigStart.clone().addScaledVector(twigDirection, twigLength * .95) : twigStart
-            plate(twigBase, turned(twigDirection, 0, -.2), side * (.5 + .5 * Math.sin(b * 1.7)))
-            if (detail.sideLeaves) plate(twigStart.clone().addScaledVector(twigDirection, twigLength * .45), turned(twigDirection, side * .9, -.05), Math.cos(b * 2.1) * side)
+            // 手前の広葉樹は片側の小枝を葉の絵に含め、幹の根張りに面数を回す。
+            const hasTwig = snowy || side === 1
+            if (!detail.twigLeaves && side > 0) continue
+            if (detail.twigs && hasTwig) limb(fineTwigs, twigStart, twigDirection, twigLength, twig.base)
+            const twigBase = hasTwig ? twigStart.clone().addScaledVector(twigDirection, twigLength * .95) : twigStart
+            const id = b * 5 + (side < 0 ? 1 : 3)
+            if (detail.twigLeaves) plate(id, twigBase, turned(twigDirection, 0, snowy ? -.2 : .39 * side - .19),
+                side * (.8 + .53 * Math.sin(b * 1.7)), detail.twigs ? twigBase : twigStart)
+            if (detail.twigs || (!snowy && b < 3 && side < 0)) {
+                const fork = hasTwig ? twigStart.clone().addScaledVector(twigDirection, twigLength * .45) : twigStart
+                plate(id + 1, fork, turned(twigDirection, side * .9, snowy ? -.05 : -.82), Math.cos(b * 2.1) * side, detail.boughs ? fork : start)
+            }
         }
     }
-    // 幹の先を上から覆う葉。
-    for (let k = 0; k < tipCount; k++) {
-        const angle = k * 2 * Math.PI / tipCount + .4
-        plate(new THREE.Vector3(0, trunk.height - .6, 0), new THREE.Vector3(Math.cos(angle), .4, Math.sin(angle)), k * .3)
+    for (let k = 0; k < detail.tips; k++) {
+        const angle = k * Math.PI / 2 + .4 + (snowy ? 0 : .28 * Math.sin(k * 8))
+        const tip = new THREE.Vector3(Math.cos(angle), snowy ? .4 : .88 + .52 * Math.cos(k * 2), Math.sin(angle))
+        plate(boughCount * 5 + k, new THREE.Vector3(0, trunk.height - .6, 0), tip, k * .3)
     }
     // 影には幹と太枝だけを残す。細枝は葉の陰に隠れるので通常描画の末尾にまとめる。
-    const woodShadowCount = detail.shadowEvery ? wood.reduce((n, g) => n + g.index!.count, 0) : 0
+    const woodShadowCount = detail.trunkSides > 3 ? wood.reduce((n, g) => n + g.index!.count, 0) : 0
     wood.push(...fineTwigs)
     const woodGeometry = mergeGeometries(wood)!
-    const crown = mergeLeaves(plates, detail.shadowEvery || 1)
-    wood.forEach(g => g.dispose()); plates.forEach(g => g.dispose())
+    const crown = mergeLeaves(plates, detail.shadowEvery, !snowy)
+    wood.forEach(g => g.dispose())
     return { woodGeometry, crown, woodShadowCount }
 }
 
@@ -301,14 +393,29 @@ function buildWoodlandTree(detail: typeof WOODLAND_LEVELS[number], snowy: boolea
  * 森林の木。数が桁違いに多いので、形は段階ごとに1本ぶんだけ作って共有し、向きと大きさだけを変える。
  * 木を区画に分けて画面外の区画を描かず、区画ごとにカメラからの距離で段階を切り替える。
  */
-function createWoodlandTrees(trees: Tree[], kit: ForestKit, snowy = false) {
+function createWoodlandTrees(trees: Tree[], kit: ForestKit, kind: 'woodland' | 'snowy' | 'pine' = 'woodland') {
+    const snowy = kind === 'snowy', pine = kind === 'pine'
+    const bark = pine ? kit.surfaces.bark.clone() : kit.surfaces.bark
+    if (pine) bark.color.set(0x6a513e)
     const group = new THREE.Group()
-    const leafMap = createLeafMap(snowy)
-    const leafMaterial = new THREE.MeshLambertMaterial({ map: leafMap, vertexColors: true, alphaTest: .25, alphaToCoverage: true, side: THREE.DoubleSide, color: snowy ? 0xffffff : 0xe5e6cf })
+    const leafMap = createLeafMap(kind)
+    const leafMaterial = new THREE.MeshLambertMaterial({
+        map: leafMap, vertexColors: true, alphaTest: .25, alphaToCoverage: true,
+        side: THREE.DoubleSide, color: snowy ? 0xffffff : pine ? 0xc4c6c7 : 0xbbb9a7,
+    })
     // 雪原の木ははじめから雪をかぶっている。ほかの地形の木は、雪が降り続くと梢から白くなる。
     if (snowy) addSnowCover(leafMaterial)
-    else applyPlantSnow(leafMaterial, WOODLAND_SNOW.low, WOODLAND_SNOW.high)
-    const levels = WOODLAND_LEVELS.map(detail => buildWoodlandTree(detail, snowy))
+    else {
+        softenCloseLeaves(leafMaterial, kind)
+        applyPlantSnow(leafMaterial, WOODLAND_SNOW.low, WOODLAND_SNOW.high)
+    }
+    const levels = WOODLAND_LEVELS.map((detail, i) => pine ? buildPine(i) : buildWoodlandTree(detail, snowy))
+    connectCrowns(levels.map(level => level.crown), pine)
+    for (let i = 0; i < levels.length - 1; i++) {
+        const rooted = i === 0 && !snowy
+        connectTrunks(levels[i]!.woodGeometry, levels[i + 1]!.woodGeometry,
+            rooted ? 7 : WOODLAND_LEVELS[i]!.trunkSides, WOODLAND_LEVELS[i + 1]!.trunkSides, rooted)
+    }
     const expand = treeBounds(levels.flatMap(level => [level.woodGeometry, level.crown.geometry]))
 
     const byChunk = new Map<string, number[]>()
@@ -328,12 +435,22 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, snowy = false) {
         members.forEach((tree, local) => {
             const { x, z, h, scale } = trees[tree]!
             dummy.position.set(x, h - .3, z)
-            dummy.rotation.set(0, tree * 1.7, 0)
-            dummy.scale.set(scale, scale * (1 + .15 * Math.sin(tree)), scale)
+            if (snowy) {
+                dummy.rotation.set(0, tree * 1.7, 0)
+                dummy.scale.set(scale, scale * (1 + .15 * Math.sin(tree)), scale)
+            } else {
+                // 木を増減しても隣の木の姿が変わらないよう、ばらつきは根元の座標で決める。
+                const phase = x * 2.171 + z * 1.273
+                const lean = pine ? .042 : .135
+                dummy.rotation.set(lean * Math.sin(phase), phase, lean * .7 * Math.cos(z * 2.53), 'YXZ')
+                const width = scale * (1 + .115 * Math.cos(phase * 2.79))
+                dummy.scale.set(width, scale * (1.12 + .24 * Math.sin(x * 3.2 - z * 1.7)), width * (.94 + .14 * Math.sin(phase)))
+            }
             dummy.updateMatrix(); dummy.matrix.toArray(matrices.array, local * 16)
             // 雪の白を濁らせないよう、雪の木は明るさだけを変える。
             if (snowy) color.setScalar(.9 + .1 * Math.sin(tree * 2.8))
-            else foliageColor(color, x, z, tree)
+            else if (pine) color.setHSL(.3, .16, .45 + .09 * Math.sin(x + 3.8 * z))
+            else foliageColor(color, x, z, x * 1.1 + z * .91)
             color.toArray(colors.array, local * 3)
             expand(box, dummy)
         })
@@ -348,7 +465,8 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, snowy = false) {
             return mesh
         }
         const views = levels.map(({ woodGeometry, crown, woodShadowCount }, level) => {
-            const wood = instanced(woodGeometry, kit.surfaces.bark)
+            const wood = instanced(woodGeometry, bark)
+            wood.receiveShadow = true
             castTreeShadow(wood, woodShadowCount)
             const leaves = instanced(crown.geometry, leafMaterial)
             leaves.instanceColor = colors
@@ -367,6 +485,7 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, snowy = false) {
     const update = treeDetailUpdater(group, chunks, LOD.woodland)
     return { group, update, cull: createTreeCulling(chunks), locate: (tree: number): TreeInstance[] => [where[tree]!], destroy() {
         meshes.forEach(mesh => mesh.dispose())
+        if (pine) bark.dispose()
         for (const { woodGeometry, crown } of levels) { woodGeometry.dispose(); crown.geometry.dispose() }
         leafMaterial.dispose(); leafMap.dispose()
     } }
@@ -375,30 +494,71 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, snowy = false) {
 function createTrees(trees: Tree[], kit: ForestKit, style: NonNullable<MapTheme['trees']>): { group: THREE.Group; parts?: TreePart[]; cull?: ReturnType<typeof createTreeCulling>; locate?: (tree: number) => TreeInstance[]; update?: (camera: THREE.Vector3, scale: number) => void; destroy(): void } {
     if (style.style === 'palm') return createPalms(trees, kit)
     if (style.style === 'dead') return createDeadTrees(trees, kit, style.barkColor ?? 0x4d463e)
-    if (style.style === 'woodland') return createWoodlandTrees(trees, kit)
-    if (style.style === 'snowy') return createWoodlandTrees(trees, kit, true)
-    return createBroadleafTrees(trees, kit)
+    if (style.style === 'snowy') return createWoodlandTrees(trees, kit, 'snowy')
+    const deciduous = style.style === 'woodland' ? createWoodlandTrees : createBroadleafTrees
+    const ratio = style.pineRatio
+    if (!ratio) return deciduous(trees, kit)
+
+    // 針葉樹は周囲にまとまって生える。伐採時は元の木の番号から各樹種内の番号を引く。
+    const firs: Tree[] = [], others: Tree[] = []
+    const indices = trees.map(tree => {
+        const grove = Math.sin(tree.x * .024) * Math.cos(tree.z * .019)
+        const value = Math.sin(tree.x * 12.9898 + tree.z * 78.233) * 43758.5453
+        // 負の番号は針葉樹（-1から）、0以上は広葉樹。
+        if (value - Math.floor(value) < ratio * (1 + grove)) return -firs.push(tree)
+        return others.push(tree) - 1
+    })
+    if (!firs.length) return deciduous(others, kit)
+    const broad = deciduous(others, kit), pine = createWoodlandTrees(firs, kit, 'pine')
+    const group = new THREE.Group()
+    group.add(broad.group, pine.group)
+    return { group,
+        locate(i) { const id = indices[i]!; return id < 0 ? pine.locate(-id - 1) : broad.locate(id) },
+        update(camera, scale) { broad.update(camera, scale); pine.update(camera, scale) },
+        cull(camera, offset) { broad.cull(camera, offset); pine.cull(camera, offset) },
+        destroy() { broad.destroy(); pine.destroy() },
+    }
 }
 
-/** 広葉樹の樹冠: 枝先の葉の房（count 枚）を、いびつな塊の中に散らして重ねる。遠くの木は枚数を減らし、1枚を大きくする。bent: 房を縦に折って反らせる（三角形が倍になる）。 */
-function broadleafCrown(count: number, size: number, shadowEvery: number, bent = true) {
-    const parts: THREE.BufferGeometry[] = []
-    for (let i = 0; i < count; i++) {
-        const a = i * 2.399963, v = 1 - 2 * (i + .5) / count
-        const r = Math.sqrt(1 - v * v), radius = .6 + .4 * (.5 + .5 * Math.sin(i * 13.7))
+/** 近景で使う170房から、すでに選んだ房から最も離れた房を順に残し、どの段階も樹冠全体を覆う。 */
+function broadleafLayout() {
+    const points = Array.from({ length: 170 }, (_, i) => {
+        const a = i * 2.399963, v = 1 - 2 * (i + .5) / 170
+        const r = Math.sqrt(1 - v * v), radius = .8 + .2 * Math.sin(i * 13.7)
+        const center = new THREE.Vector3(Math.cos(a) * r * 7, v * 8, Math.sin(a) * r * 7).multiplyScalar(radius)
+        return { i, a, v, center, distance: Infinity }
+    })
+    const order = []
+    let next = points[0]!
+    for (let n = 0; n < points.length; n++) {
+        const { center } = next
+        order.push(next)
+        next.distance = 0
+        for (const point of points) {
+            point.distance = Math.min(point.distance, point.center.distanceToSquared(center))
+            if (point.distance > next.distance) next = point
+        }
+    }
+    return order
+}
+
+const broadleafPoints = broadleafLayout()
+
+function broadleafCrown(count: number, size: number, shadowEvery: number, bent = false) {
+    const parts = new Map<number, THREE.BufferGeometry>()
+    for (const { i, a, v, center } of broadleafPoints.slice(0, count)) {
         // 遠い房は縦に引き伸ばさず、横にも広げて樹冠を丸く保つ。
         const spread = 1 + .12 * (size - 1)
         const geometry = leafPlate(4.8 * size * spread, 6 * size / spread, false, bent)
         geometry.rotateZ(Math.sin(i * 4.7) * .53)
         geometry.rotateX(-.55 * v + .26 * Math.cos(i * 1.9))
         geometry.rotateY(a + .8)
-        geometry.translate(Math.cos(a) * r * 7 * radius, v * 8 * radius, Math.sin(a) * r * 7 * radius)
+        const shrink = 1 - .16 * (size - 1)
+        geometry.translate(center.x * shrink, center.y * shrink, center.z * shrink)
         geometry.computeVertexNormals()
-        parts.push(geometry)
+        parts.set(i, geometry)
     }
-    const crown = mergeLeaves(parts, shadowEvery)
-    parts.forEach(g => g.dispose())
-    return crown
+    return mergeLeaves(parts, shadowEvery)
 }
 
 /**
@@ -410,16 +570,25 @@ function createBroadleafTrees(trees: Tree[], kit: ForestKit) {
     const group = new THREE.Group()
     // A branch spray with individual leaf silhouettes, shared by all crowns.
     const leafMap = createLeafMap()
-    const leafMaterial = new THREE.MeshStandardMaterial({ map: leafMap, vertexColors: true, alphaTest: .25, alphaToCoverage: true, side: THREE.DoubleSide, roughness: .95, color: 0xdce1c1 })
+    const leafMaterial = new THREE.MeshStandardMaterial({ map: leafMap, vertexColors: true, alphaTest: .25, alphaToCoverage: true, side: THREE.DoubleSide, roughness: .95, color: 0xcac7ae })
+    softenCloseLeaves(leafMaterial)
     applyPlantSnow(leafMaterial, BROADLEAF_SNOW.low, BROADLEAF_SNOW.high)
     // 戦闘を見下ろす距離では枝を残し、房を1枚の平面にする。接写時だけ房を折り曲げる。
-    const nearCrown = broadleafCrown(170, 1, 4), middleCrown = broadleafCrown(76, 1.36, 3, false)
-    const farCrown = broadleafCrown(28, 1.9, 2, false), distantCrown = broadleafCrown(9, 3.1, 1, false)
+    const nearCrown = broadleafCrown(170, 1, 4, true), middleCrown = broadleafCrown(76, 1.36, 3)
+    const farCrown = broadleafCrown(28, 1.9, 2), distantCrown = broadleafCrown(13, 2.85, 3)
     const crowns = [nearCrown, middleCrown, farCrown, distantCrown]
+    connectCrowns(crowns)
     const expand = treeBounds(crowns.map(c => c.geometry))
-    const trunkGeometry = new THREE.CylinderGeometry(.55, 1, 1, 12), farTrunkGeometry = new THREE.CylinderGeometry(.55, 1, 1, 5)
+    const trunkGeometry = rootedTrunk(1, .55, 16, 10).scale(1, 1 / 16, 1).translate(0, -.5, 0), farTrunkGeometry = new THREE.CylinderGeometry(.55, 1, 1, 5, 1, true)
     // 俯瞰時の枝と最遠景の幹は、根元が木や地面に埋まる三角錐で描く。
     const distantTrunkGeometry = new THREE.ConeGeometry(1.15, 1, 3, 1, true)
+    connectTrunks(trunkGeometry, farTrunkGeometry, 10, 5, true)
+    const middleBranch = distantTrunkGeometry.clone()
+    const collapsed = middleBranch.getAttribute('position').clone()
+    for (let i = 0; i < collapsed.count; i++) collapsed.setXYZ(i, 0, -.5, 0)
+    middleBranch.morphAttributes.position = [collapsed]
+    const farTrunk = farTrunkGeometry.clone()
+    connectTrunks(farTrunk, distantTrunkGeometry, 5, 3, false)
     const byChunk = new Map<string, number[]>()
     trees.forEach((tree, i) => {
         const key = `${Math.floor(tree.x / TREE_CHUNK)},${Math.floor(tree.z / TREE_CHUNK)}`
@@ -438,7 +607,7 @@ function createBroadleafTrees(trees: Tree[], kit: ForestKit) {
         const box = new THREE.Box3()
         members.forEach((i, local) => {
             const tree = trees[i]!
-            dummy.rotation.set(0, 0, 0)
+            dummy.rotation.set(0, i * 1.7, 0)
             dummy.position.set(tree.x, tree.h + 8 * tree.scale, tree.z)
             dummy.scale.set(.85 * tree.scale, 16 * tree.scale, .85 * tree.scale)
             dummy.updateMatrix(); dummy.matrix.toArray(trunkMatrices.array, local * 16)
@@ -480,14 +649,15 @@ function createBroadleafTrees(trees: Tree[], kit: ForestKit) {
         }
         const near = new THREE.Group(), middle = new THREE.Group(), far = new THREE.Group(), distant = new THREE.Group()
         const trunks = instanced(trunkGeometry, kit.surfaces.bark, trunkMatrices, members.length)
+        trunks.receiveShadow = true
         const branches = instanced(farTrunkGeometry, kit.surfaces.bark, branchMatrices, members.length * 5)
         branches.castShadow = false
         const leaves = leavesOf(nearCrown)
         near.add(trunks, branches, leaves)
-        const middleBranches = instanced(distantTrunkGeometry, kit.surfaces.bark, branchMatrices, members.length * 5)
+        const middleBranches = instanced(middleBranch, kit.surfaces.bark, branchMatrices, members.length * 5)
         middleBranches.castShadow = false
         middle.add(instanced(farTrunkGeometry, kit.surfaces.bark, trunkMatrices, members.length), middleBranches, leavesOf(middleCrown))
-        far.add(instanced(farTrunkGeometry, kit.surfaces.bark, trunkMatrices, members.length), leavesOf(farCrown))
+        far.add(instanced(farTrunk, kit.surfaces.bark, trunkMatrices, members.length), leavesOf(farCrown))
         const distantTrunks = instanced(distantTrunkGeometry, kit.surfaces.bark, trunkMatrices, members.length)
         distantTrunks.castShadow = false
         distant.add(distantTrunks, leavesOf(distantCrown))
@@ -504,6 +674,7 @@ function createBroadleafTrees(trees: Tree[], kit: ForestKit) {
     return { group, update, cull: createTreeCulling(chunks), locate: (tree: number): TreeInstance[] => where[tree]!, destroy() {
         meshes.forEach(mesh => mesh.dispose())
         trunkGeometry.dispose(); farTrunkGeometry.dispose(); distantTrunkGeometry.dispose()
+        middleBranch.dispose(); farTrunk.dispose()
         for (const crown of crowns) crown.geometry.dispose()
         leafMaterial.dispose(); leafMap.dispose()
     } }

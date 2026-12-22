@@ -42,7 +42,8 @@ export function terrainIndices(xs: number[], ys: number[], size: number) {
 }
 
 /** Shared world coordinates and normals prevent a visible join around the battlefield. */
-export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<typeof createLandscape>, material: THREE.Material, ground: MapTheme['ground']) {
+export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<typeof createLandscape>, material: THREE.Material, ground: MapTheme['ground'], trail?: (x: number) => number) {
+    const grassland = ['standard', 'greatRiver', 'meadow', 'forest', 'marsh'].includes(field.mapType)
     const make = () => ({ positions: [] as number[], normals: [] as number[], colors: [] as number[], indices: [] as number[] })
     type Buffers = ReturnType<typeof make>
     const green = new THREE.Color(ground.base), dry = new THREE.Color(ground.patch), rock = new THREE.Color(ground.rock), sand = new THREE.Color(ground.shore)
@@ -67,9 +68,23 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
         buffers.normals.push(normal.x * 32767, normal.y * 32767, normal.z * 32767)
         buffers.colors.push(Math.min(1, color.r) * 65535, Math.min(1, color.g) * 65535, Math.min(1, color.b) * 65535)
     }
+    // 草地と踏み跡までの符号付き距離。道の両側をまたぐ粗い三角形でも中心線を補間できる。
+    const pathCenters = trail && Array.from({ length: field.size }, (_, i) => trail(MAP_MIN + i * MESH_STEP))
+    const cover = (positions: number[], paths?: number[]) => {
+        const data = new Int8Array(positions.length)
+        for (let i = 0, k = 0; i < positions.length; i += 3) {
+            data[k++] = grassland ? 127 : 0
+            const center = paths?.[(i / 3) % field.size]
+            const offset = center === undefined ? 32 : positions[i + 2]! - center
+            data[k++] = Number.isFinite(offset) ? 127 : 0
+            data[k++] = Math.round(127 * Math.max(-1, Math.min(1, offset / 32)))
+        }
+        return new THREE.Int8BufferAttribute(data, 3, true)
+    }
     // 座標はそのまま、法線と色は正規化した16ビット。模様は座標から引くのでUVを持たない。
-    const attributesOf = (buffers: Buffers) => ({
+    const attributesOf = (buffers: Buffers, paths?: number[]) => ({
         position: new THREE.Float32BufferAttribute(buffers.positions, 3),
+        cover: cover(buffers.positions, paths),
         normal: new THREE.Int16BufferAttribute(buffers.normals, 3, true),
         color: new THREE.Uint16BufferAttribute(buffers.colors, 3, true),
     })
@@ -121,7 +136,25 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
             surround.indices.push(a, b, a + ringSize, b, b + ringSize, a + ringSize)
         }
     })
-    const attributes = attributesOf(central)
+    const attributes = attributesOf(central, pathCenters)
+    // 根元にたまる暗い腐葉土。樹冠の動的な影と分け、伐採後も土の色は残す。
+    const forestFloor = (trees: { x: number; z: number; scale: number }[]) => {
+        if (!grassland) return
+        const colors = attributes.color.array
+        for (const tree of trees) {
+            const x = (tree.x - MAP_MIN) / MESH_STEP, z = (tree.z - MAP_MIN) / MESH_STEP
+            const radius = Math.min(2.4, tree.scale * 1.65)
+            for (let j = Math.ceil(z - radius); j <= z + radius; j++) for (let i = Math.ceil(x - radius); i <= x + radius; i++) {
+                if (i <= 0 || i >= size - 1 || j <= 0 || j >= size - 1) continue
+                const falloff = 1 - ((i - x) ** 2 + (j - z) ** 2) / (radius * radius)
+                if (falloff <= 0) continue
+                const k = (j * size + i) * 3, weight = falloff * falloff
+                colors[k]! *= 1 - .24 * weight
+                colors[k + 1]! *= 1 - .48 * weight
+                colors[k + 2]! *= 1 - .43 * weight
+            }
+        }
+    }
     const terrain = new THREE.Group()
     terrain.name = 'battlefield-terrain'
     const geometries: THREE.BufferGeometry[] = []
@@ -184,5 +217,5 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
         return sample.u >= -1e-5 && sample.v >= -1e-5 && sample.u + sample.v <= 1 + 1e-5
             ? sample.height : triangle(x, y, b, b + ringSize, a + ringSize).height
     }
-    return { terrain, surroundings, heightAt, update, destroy() { geometries.forEach(g => g.dispose()); surroundings.geometry.dispose() } }
+    return { terrain, surroundings, heightAt, forestFloor, update, destroy() { geometries.forEach(g => g.dispose()); surroundings.geometry.dispose() } }
 }

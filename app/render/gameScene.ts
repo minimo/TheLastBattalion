@@ -286,17 +286,33 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
     sun.target.position.set(LOGICAL_SIZE / 2, 0, LOGICAL_SIZE / 2)
     sun.castShadow = true
     sun.shadow.mapSize.setScalar(settings.shadowSize)
-    Object.assign(sun.shadow.camera, { left: -SHADOW_HALF, right: SHADOW_HALF, top: SHADOW_HALF, bottom: -SHADOW_HALF, near: 1, far: 2600 })
+    // 接写時は影の画素を手前の枝葉と足元に割く。段階の境目で頻繁に切り替えない。
+    let shadowHalf = 0
     /** 影の範囲を注視点へ寄せる。影の網目の大きさ単位で動かし、動かすたびに影の縁がちらつかないようにする。 */
     const followShadow = () => {
-        const shadowTexel = SHADOW_HALF * 2 / sun.shadow.mapSize.x
+        const distance = camera.position.distanceTo(controls.target)
+        const half = distance < (shadowHalf === 180 ? 125 : 100) ? 180
+            : distance < (shadowHalf === 480 ? 350 : 300) ? 480 : SHADOW_HALF
+        if (half !== shadowHalf) {
+            // 接写で足元の斜面や手前の枝を切らない。引いたら遠景用の深度精度に戻す。
+            const near = half === 180 ? 6.5 : 8
+            if (camera.near !== near) {
+                camera.near = near
+                camera.updateProjectionMatrix()
+            }
+            shadowHalf = half
+            Object.assign(sun.shadow.camera, { left: -half, right: half, top: half, bottom: -half, near: 1, far: 2600 })
+            sun.shadow.camera.updateProjectionMatrix()
+            sun.shadow.normalBias = half / 1000
+            sun.shadow.needsUpdate = true
+        }
+        const shadowTexel = half * 2 / sun.shadow.mapSize.x
         const x = Math.round(controls.target.x / shadowTexel) * shadowTexel, z = Math.round(controls.target.z / shadowTexel) * shadowTexel
         sun.target.position.set(x, 0, z)
         sun.position.set(x, 0, z).add(SUN_OFFSET)
     }
     const shadowSchedule = createShadowSchedule()
     sun.shadow.bias = -.0004
-    sun.shadow.normalBias = 1.2
     scene.add(sky, sun, sun.target)
     let light: MapTheme['light'] = MAP_THEME.standard.light
     const sunDay = new THREE.Color(), sunNight = new THREE.Color()

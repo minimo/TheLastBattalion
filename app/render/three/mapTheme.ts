@@ -17,7 +17,7 @@ export interface MapTheme {
     /** 岩の色（HSLの色相・彩度・明度の下限）、数の上限、置き始める高さ。 */
     rocks: { hue: number; saturation: number; lightness: number; count: number; above: number }
     /** 木の形、戦場の外に植える数の上限、（枯れ木の）幹の色。woodland は部隊の動ける範囲に林のマスの木が立つので、飾りの木はその外だけに植える。 */
-    trees: { style: TreeStyle; outsideCount: number; barkColor?: number }
+    trees: { style: TreeStyle; outsideCount: number; pineRatio?: number; barkColor?: number }
     /** 水面の色と不透明度。roughness・metalness が小さいほど空を強く映す。 */
     water: { color: number; opacity: number; roughness: number; metalness: number; /** 凍っていて、さざ波が立たない。 */ frozen?: boolean }
     sky: {
@@ -40,7 +40,7 @@ export const MAP_THEME: Record<MapType, MapTheme> = {
         ground: { base: 0x596d49, patch: 0x96916b, patchAmount: .5, rock: 0x807e72, shore: 0x968d70 },
         grass: { color: 0x738456, count: 2600 },
         rocks: { hue: .12, saturation: .08, lightness: .55, count: 260, above: 35 },
-        trees: { style: 'broadleaf', outsideCount: 500 },
+        trees: { style: 'broadleaf', outsideCount: 500, pineRatio: .18 },
         water: { color: 0x466e73, opacity: .87, roughness: .2, metalness: .45 },
         sky: {
             dayZenith: 0x79a8cc, dayHorizon: 0xb6c9cb, nightZenith: 0x1c2948, nightHorizon: 0x202d43,
@@ -66,7 +66,7 @@ export const MAP_THEME: Record<MapType, MapTheme> = {
         ground: { base: 0x4f6a3e, patch: 0x75824f, patchAmount: .4, rock: 0x77766a, shore: 0x8e8a63 },
         grass: { color: 0x6a8049, count: 3200 },
         rocks: { hue: .12, saturation: .07, lightness: .55, count: 60, above: 40 },
-        trees: { style: 'woodland', outsideCount: 500 },
+        trees: { style: 'woodland', outsideCount: 500, pineRatio: .28 },
         water: { color: 0x466e73, opacity: .87, roughness: .2, metalness: .45 },
         sky: {
             dayZenith: 0x72a7d8, dayHorizon: 0xbcd3d6, nightZenith: 0x1c2948, nightHorizon: 0x202d43,
@@ -92,7 +92,7 @@ export const MAP_THEME: Record<MapType, MapTheme> = {
         ground: { base: 0x5a6e47, patch: 0x8f8c66, patchAmount: .45, rock: 0x7f7d71, shore: 0x9a8f6f },
         grass: { color: 0x748657, count: 2600 },
         rocks: { hue: .12, saturation: .08, lightness: .55, count: 200, above: 35 },
-        trees: { style: 'broadleaf', outsideCount: 500 },
+        trees: { style: 'broadleaf', outsideCount: 500, pineRatio: .18 },
         water: { color: 0x2f5e6e, opacity: .93, roughness: .2, metalness: .45 },
         sky: {
             dayZenith: 0x79a8cc, dayHorizon: 0xb8cacc, nightZenith: 0x1c2948, nightHorizon: 0x202d43,

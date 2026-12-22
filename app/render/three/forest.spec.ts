@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as THREE from 'three'
+import { LOD } from '../performance/lod'
+import { MAP_THEME } from './mapTheme'
 import { createForest } from './forest'
 
 // GPUを使わずに実際の形状、インスタンス、描画範囲を調べる。Canvasの描画だけを省略する。
@@ -24,6 +26,110 @@ const frustum = (camera: THREE.Camera) => new THREE.Frustum().setFromProjectionM
 )
 
 describe('樹冠と描画範囲', () => {
+    it('森林では幹の傾きと葉色が木の並び順や描画距離に左右されない', () => {
+        const row = Array.from({ length: 18 }, (_, i) => ({ x: i * 16, z: 0, h: 5, scale: 1 }))
+        const appearance = (trees: typeof row, height: number) => {
+            const forest = createForest(trees, kit, MAP_THEME.forest.trees)
+            forest.update(new THREE.Vector3(0, height, 0))
+            const samples = new Map<number, number[]>()
+            const matrix = new THREE.Matrix4(), color = new THREE.Color()
+            forest.group.traverseVisible(mesh => {
+                if (!(mesh instanceof THREE.InstancedMesh) || !mesh.instanceColor) return
+                for (let i = 0; i < mesh.count; i++) {
+                    mesh.getMatrixAt(i, matrix)
+                    mesh.getColorAt(i, color)
+                    samples.set(matrix.elements[12]!, [...matrix.elements, ...color.toArray()])
+                }
+            })
+            forest.destroy()
+            return samples
+        }
+        const near = appearance(row, 40)
+        expect(near.size).toBe(row.length)
+        expect([...near.values()].some(m => Math.hypot(m[4]!, m[6]!) > .05)).toBe(true)
+        expect(appearance([...row].reverse(), 1800)).toEqual(near)
+    })
+
+    it.each(['standard', 'forest'] as const)('%s の混交林は伐採するマスを樹種・詳細度で取り違えない', map => {
+        const row = Array.from({ length: 18 }, (_, i) => ({ x: i * 16, z: 0, h: 5, scale: 1 }))
+        const forest = createForest(row, kit, MAP_THEME[map].trees)
+        const matrix = new THREE.Matrix4()
+        const standing = (y: number) => {
+            forest.update(new THREE.Vector3(0, y, 0))
+            const cells: number[] = [], types = new Set<THREE.Material>()
+            forest.group.traverseVisible(mesh => {
+                if (!(mesh instanceof THREE.InstancedMesh) || !mesh.instanceColor) return
+                types.add(mesh.material)
+                for (let i = 0; i < mesh.count; i++) {
+                    mesh.getMatrixAt(i, matrix)
+                    if (matrix.determinant()) cells.push(matrix.elements[12]! / 16)
+                }
+            })
+            expect(types.size).toBe(2)
+            return cells.sort((a, b) => a - b)
+        }
+        const all = row.map((_, i) => i)
+        expect(standing(30)).toEqual(all)
+        forest.fell(all.filter(i => i % 2 === 0).map(gx => ({ gx, gy: 0 })))
+        for (const height of [40, 530, 870, 1600]) expect(standing(height)).toEqual(all.filter(i => i % 2))
+        forest.regrow()
+        expect(standing(30)).toEqual(all)
+        forest.destroy()
+    })
+
+    it.each([...styles, 'pine'] as const)('%s のLOD境界では樹冠と影の枝先が一致し、往復しても形が跳ねない', style => {
+        const forest = createForest([{ x: 0, z: 0, h: 0, scale: 1 }], kit, {
+            style: style === 'pine' ? 'woodland' : style, pineRatio: style === 'pine' ? 1 : 0, outsideCount: 0,
+        })
+        const camera = new THREE.Vector3(), sample = new THREE.Mesh()
+        sample.morphTargetInfluences = [0]
+        const leavesAt = (height: number) => {
+            forest.update(camera.set(0, height, 0))
+            let crown: THREE.InstancedMesh | undefined
+            forest.group.traverseVisible(m => {
+                if (m instanceof THREE.InstancedMesh && m.instanceColor && m.count) crown = m
+            })
+            return crown!
+        }
+        const weight = (mesh: THREE.InstancedMesh) => {
+            mesh.getMorphAt(0, sample)
+            return sample.morphTargetInfluences![0]!
+        }
+        const tips = (mesh: THREE.InstancedMesh, morphed: boolean, shadow: boolean) => {
+            const g = mesh.geometry, points = new Set<string>()
+            const p = morphed ? g.morphAttributes.position![0]! : g.getAttribute('position')
+            if (shadow) Reflect.apply(mesh.onBeforeShadow, mesh, [])
+            const end = Math.min(g.index!.count, g.drawRange.count)
+            for (let i = 0; i < end; i++) {
+                const j = g.index!.getX(i)
+                points.add([p.getX(j), p.getY(j), p.getZ(j)].join(','))
+            }
+            if (shadow) Reflect.apply(mesh.onAfterShadow, mesh, [])
+            return points
+        }
+        const limits = style === 'broadleaf' ? LOD.broadleaf : LOD.woodland
+        for (const boundary of limits.distances) {
+            const fine = leavesAt(boundary - limits.margin)
+            expect(weight(fine)).toBeGreaterThan(0)
+            expect(weight(fine)).toBeLessThan(1)
+            expect(leavesAt(boundary + limits.margin).id).toBe(fine.id)
+            expect(weight(fine)).toBe(1)
+            const coarse = leavesAt(boundary + limits.margin + 60)
+            expect(coarse.id).not.toBe(fine.id)
+            for (const shadow of [false, true]) {
+                const before = tips(fine, true, shadow)
+                expect([...tips(coarse, false, shadow)].every(p => before.has(p))).toBe(true)
+            }
+            // 区画上端からの距離で切り替わるため、戻り側は最初に精細な木に戻る高さを探す。
+            let y = boundary + limits.margin
+            expect(leavesAt(y).id).toBe(coarse.id)
+            while (y > boundary - limits.margin && leavesAt(y).id === coarse.id) y -= .25
+            expect(leavesAt(y).id).toBe(fine.id)
+            expect(weight(fine)).toBeCloseTo(1, 3)
+        }
+        forest.destroy()
+    })
+
     it.each(styles)('%s の全段階で梢に明暗があり、回転した大木の枝先が描画範囲をはみ出さない', style => {
         const forest = start(style, [1, 1.82, 1.7].map((scale, i) => ({ x: 16 + i, z: 16, h: i * 5, scale })))
         const levels = new Set<THREE.BufferGeometry>()

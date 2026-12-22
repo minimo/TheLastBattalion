@@ -1,5 +1,7 @@
 import * as THREE from 'three'
 import { createGroundMaterial, createSurfaceDetail } from './terrainSurface'
+import { createFloorDetail } from './forestFloor'
+import { barkMap } from './treeSurface'
 import { createResources } from './resources'
 import { applySurfaceSnow } from './snowCover'
 
@@ -88,11 +90,29 @@ export function createSurfaceMaterials() {
     const stone = stoneOf(0xa3a197)
     const woodOf = palette(color => make(color, 'wood'))
     const wood = woodOf(0x83634b)
-    const bark = make(0x625b45, 'wood', { bumpScale: .4 })
-    families.delete(bark)
+    const barkTexture = resources.own(barkMap())
+    const bark = resources.own(new THREE.MeshStandardMaterial({
+        color: 0xb4a990, roughness: .94, map: barkTexture, bumpMap: barkTexture, bumpScale: .11,
+    }))
+    // 同じ幹でも周囲の木と明るさ・樹皮の向きをずらす。
+    bark.onBeforeCompile = shader => {
+        shader.vertexShader = 'varying float vBarkShade;\n' + shader.vertexShader.replace('#include <uv_vertex>', `
+            #include <uv_vertex>
+            vBarkShade = 1.;
+            #ifdef USE_INSTANCING
+                float variation = fract(dot(instanceMatrix[3].xz, vec2(.317, .193)));
+                vBarkShade = .34 + .76 * variation;
+                vMapUv.x += variation;
+                vBumpMapUv.x += variation;
+            #endif`)
+        shader.fragmentShader = 'varying float vBarkShade;\n' + shader.fragmentShader.replace('#include <map_fragment>',
+            '#include <map_fragment>\n diffuseColor.rgb *= vBarkShade;')
+    }
+    applySurfaceSnow(bark)
     const detail = resources.own(createSurfaceDetail())
-    const ground = resources.own(createGroundMaterial(detail))
+    const floor = resources.own(createFloorDetail())
+    const ground = resources.own(createGroundMaterial(detail, floor))
     const metal = palette(color => make(color, 'metal', { metalness: .8, roughness: .38, bumpScale: .025 }))
     const cloth = palette(color => make(color, 'cloth', { roughness: 1, side: THREE.DoubleSide }))
-    return { stone, stoneOf, wood, woodOf, bark, ground, detail, material, metal, cloth, buildingMaterial, destroy: resources.dispose }
+    return { stone, stoneOf, wood, woodOf, bark, ground, detail, floor, material, metal, cloth, buildingMaterial, destroy: resources.dispose }
 }

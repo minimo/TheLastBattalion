@@ -7,6 +7,7 @@ import { BRIDGE_HEIGHT, createHeightfield } from './heightfield'
 import { createLandscape, LANDSCAPE_RADIUS, TERRAIN_CENTER } from './landscape'
 import { createWaterMaterial } from './terrainSurface'
 import { createTerrainMeshes } from './terrainMesh'
+import { forestTrail } from './forestFloor'
 import { createScenery } from './scenery'
 import type { ModelKit } from './models'
 import { createFortGroundSampler, fortFootprint, gridToLocal, inForestClearing, localToWorld } from '../../game/fortLayout'
@@ -38,13 +39,14 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
     // 砦の敷地と正門前、城の周りには木・岩・草を置かない。
     const reserved = (x: number, y: number) => inCastle(x, y) || foundations.some(f => x > f.minX - 14 && x < f.maxX + 14 && y > f.minY - 14 && y < f.maxY + 14)
     const landscape = createLandscape(grid, coreField, [], shape)
-    const terrainMeshes = createTerrainMeshes(coreField, landscape, kit.surfaces.ground, theme.ground)
+    const trail = mapType === 'forest' ? forestTrail(camps) : undefined
+    const terrainMeshes = createTerrainMeshes(coreField, landscape, kit.surfaces.ground, theme.ground, trail)
     const field = { ...coreField, heightAt: terrainMeshes.heightAt,
         surfaceAt: (x: number, y: number) => landscape.inside(x, y) ? landscape.surfaceAt(x, y) : Math.max(0, terrainMeshes.heightAt(x, y)),
     }
     const { terrain, surroundings } = terrainMeshes
     group.add(terrain, surroundings)
-    const scenery = createScenery(grid, reserved, landscape, field.heightAt, theme)
+    const scenery = createScenery(grid, reserved, landscape, field.heightAt, theme, trail)
     group.add(scenery.group)
 
     const trees: { x: number; z: number; h: number; scale: number }[] = []
@@ -106,7 +108,11 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
     const stumps: typeof trees = []
     if (mapType === 'forest') for (let j = 0; j < grid.length; j++) for (let i = 0; i < grid.length; i++) {
         const t = getTerrainTile(source, i, j)
-        const tx = i * TILE_PX + Math.sin(i * 17 + j * 31) * 5, tz = j * TILE_PX + Math.cos(i * 13 + j * 7) * 5
+        const tx = i * TILE_PX + Math.sin(i * 17 + j * 31) * 5
+        const center = j * TILE_PX, path = trail?.(tx)
+        let tz = center + Math.cos(i * 13 + j * 7) * 5
+        // 幹だけを同じマスの路肩側へ寄せ、伐採・視界のマスは変えない。
+        if (path !== undefined && Math.abs(tz - path) < 7) tz = center + (center < path ? -7 : 7)
         if (reserved(tx, tz)) continue
         // 部隊の動けない遠景は1マスおきに立て、木を大きくして茂り方を保つ。
         const distant = tx < PLAYABLE_MIN || tx > PLAYABLE_MAX || tz < PLAYABLE_MIN || tz > PLAYABLE_MAX
@@ -126,7 +132,9 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
         const p = localToWorld(fort, lx + Math.sin(lx * 7.1 + ly) * .3, ly + Math.cos(ly * 5.3 + lx) * .3)
         trees.push({ x: p.x, z: p.y, h: field.heightAt(p.x, p.y) - 1, scale: .6 + .25 * (1 + Math.sin(lx * 3 + ly)) })
     }
-    const forest = createForest([...trees, ...scenery.trees], kit, theme.trees)
+    const stands = [...trees, ...scenery.trees]
+    terrainMeshes.forestFloor(stands)
+    const forest = createForest(stands, kit, theme.trees)
     group.add(forest.group)
     // The terrain itself shapes the shoreline; no square water-tile silhouettes.
     const waterGeometry = new THREE.PlaneGeometry(LANDSCAPE_RADIUS * 2, LANDSCAPE_RADIUS * 2)
