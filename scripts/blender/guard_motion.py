@@ -2,7 +2,7 @@
 Animation space is the same as the game: metres, Y up and +Z forward.
 """
 from pathlib import Path
-from math import sin, cos, tau, pi, radians, sqrt
+from math import sin, cos, tau, pi, radians, sqrt, exp
 import bpy
 from mathutils import Vector as V, Matrix as M
 
@@ -168,7 +168,36 @@ def leg(m,side,goal,angle):
         m[name+side]=T(x) @ q.to_matrix().to_4x4() @ T(-start)
     m['Boot'+side]=T(goal) @ angle @ T(-ankle)
 
-def pose(kind,t,slope):
+def reach_limit(side, goal, pelvis, shift, margin):
+    _,hip,knee=bones['Thigh'+side]
+    ankle=bones['Boot'+side][1]
+    delta=goal-(hips+pelvis @ (hip-hips)+shift)
+    reach=(hip-knee).length+(knee-ankle).length-margin
+    return delta.y+shift.y+sqrt(max(0,reach**2-delta.x**2-delta.z**2))
+
+def gait_heights(run, slope, frames):
+    # Plan the whole cycle before solving knees. Clamping the pelvis at
+    # individual frames made the helmet and shield snap at full extension.
+    heights, limits = [], []
+    for i in range(frames):
+        t=i/frames
+        wave=cos(t*tau)
+        pelvis=rot(0,.065*wave,.028*wave)
+        shift=V((-.027*sin(t*tau),0,0))
+        heights.append(-.078+.030*cos(2*tau*(t-.43)) if run else -.038-.021*cos(2*tau*(t-.05)))
+        limits.append(min(reach_limit(side, stride(t,side,run,slope)[0], pelvis, shift, .014)
+                          for _,side in sides))
+    # Spread each required dip across neighbouring frames, including the
+    # loop boundary. Each pass clears at least one constraint permanently.
+    for _ in range(frames):
+        drop,peak=max((h-limit,i) for i,(h,limit) in enumerate(zip(heights,limits)))
+        if drop < 1e-6:
+            break
+        for i in range(frames):
+            heights[i]-=drop*exp(-6*sin(pi*(i-peak)/frames)**2)
+    return heights
+
+def pose(kind,t,slope,rise):
     move=kind in ('Walk','Run')
     run=kind=='Run'
     wave=cos(t*tau) if move else 0
@@ -182,9 +211,6 @@ def pose(kind,t,slope):
     down=smooth(t/.64) if kind=='Fall' else 0
     fall=smooth((t-.28)/.68) if kind=='Fall' else 0
     turn=.065*wave+.16*wind-.16*hit-.18*follow+.09*recoil
-    rise=0
-    if move:
-        rise=(-.044 + .042*cos(2*tau*(t-.43))) if run else (-.018-.021*cos(2*tau*(t-.05)))
     shift=V((-.027*sin(t*tau) if move else -.024*brace,
              rise-.038*hit-.06*brace-.028*recoil-.50*down-.087*fall,
              .083*hit+.045*follow-.055*wind-.055*recoil-.21*down-.09*fall))
@@ -204,12 +230,7 @@ def pose(kind,t,slope):
             foot.z += down*(.12 if s<0 else .27)+fall*(.08 if s<0 else .03)
             foot.y += .11*(cos(roll)-1)+.07*sin(roll)
             targets[side]=foot,rot(-roll,.19*s*fall)
-        # Keep both IK chains in reach, including the lower foot on a slope.
-        _,hip,knee=bones['Thigh'+side]
-        ankle=bones['Boot'+side][1]
-        delta=targets[side][0]-(hips+pelvis @ (hip-hips)+shift)
-        reach=(hip-knee).length+(knee-ankle).length-.004
-        shift.y=min(shift.y,delta.y+shift.y+sqrt(max(0,reach**2-delta.x**2-delta.z**2)))
+            shift.y=min(shift.y,reach_limit(side,foot,pelvis,shift,.004))
     m={'Pelvis':T(shift) @ around(hips,pelvis)}
     for s,side in sides:
         leg(m,side,*targets[side])
@@ -220,7 +241,7 @@ def pose(kind,t,slope):
     m['Neck']=m['Chest'] @ around(neck,rot(-.30*lean*(1-fall),-.35*(twist+turn)))
     m['Helm']=m['Neck'] @ around(head,rot(.02*breath+.105*brace-.12*recoil+.16*down-.065*fall,-.43*(twist+turn)))
     # Fold each row of cloth against the ground, keeping it behind the torso.
-    drape=.025+.095*abs(wave)+.12*hit+.015*breath+.24*recoil
+    drape=.025+.095*wave**2+.12*hit+.015*breath+.24*recoil
     for layer,part in enumerate(cloth):
         anchor=bones['Mantle'][1]
         local=rot(drape*(layer+1)/3 + .5*down*(1-fall),-.34*twist*(layer+1),0)
@@ -243,11 +264,11 @@ def pose(kind,t,slope):
             hand=.03*wave-.13*brace+.17*recoil+.19*fall
             lateral=-.26*hit-.28*follow-.13*brace-.43*down
             yaw=-.17*brace-.11*wind
-            if run:
-                # Let the leading knee pass behind the lower rim of the shield.
-                upper -= .28
-                fore -= .14
-                hand -= .35
+            if move:
+                # Keep the leading knee behind the rim as the pelvis lowers.
+                upper -= .28 if run else .09
+                fore -= .14 if run else .04
+                hand -= .35 if run else .11
         base=m['Chest']
         def settle(direction, original, target):
             # Let the arm unfold sideways as the torso rolls onto its back.
@@ -287,11 +308,12 @@ for clip,frames in clips.items():
     kind=clip.removesuffix('Up').removesuffix('Down')
     slope=radians(10 if clip.endswith('Up') else -10 if clip.endswith('Down') else 0)
     frames *= 2
+    heights=gait_heights(kind=='Run',slope,frames) if kind in ('Walk','Run') else None
     action=bpy.data.actions.new(clip)
     rig.animation_data.action=action
     previous={}
     for frame in range(frames+1):
-        m=pose(kind,frame/frames,slope)
+        m=pose(kind,frame/frames,slope,heights[frame%frames] if heights else 0)
         for name, (parent,_,_) in bones.items():
             local=(m[parent].inverted() @ m[name]) if parent else m[name]
             basis=rest[name].inverted() @ to_blender @ local @ to_game @ rest[name]

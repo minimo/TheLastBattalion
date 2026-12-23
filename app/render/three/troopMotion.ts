@@ -1,10 +1,26 @@
+import { bend, segment } from './troopJoints'
 import * as T from 'three'
+import { bakeFalls, sampleFall, troopStride, poseOwners } from './troopFall'
+import { restingPose, restRows } from './troopRest'
+import { aimRows, bowFrame, bowPose, bowSocket, type Launch } from './archery'
 import type { Soldier } from '../../types/game'
-import { B, bones, point as v, troops, type TroopRig } from './troopRig'
+import { B, bones, point as v, satchel, troops, type TroopRig } from './troopRig'
 import { gaitPhase, strideLength, type GaitState } from './troopGait'
 import { METER } from '../../game/dimensions'
 
-const frames = { idle: 0, walk: 12, run: 40, strike: 64, fall: 80, hit: 96, aim: 104, elevated: 124, end: 144 }
+// Rows 104–135 are role-specific. Rows 136–143 hold the opposite recoil.
+const frames = {
+    walk: 12,
+    run: 40,
+    strike: 64,
+    fall: 80,
+    hit: 96,
+    extra: 104,
+    second: 120,
+    brace: 128,
+    leftHit: 136,
+    end: troopStride,
+}
 const tau = 2 * Math.PI
 const clamp = (t: number) => Math.max(0, Math.min(1, t))
 type P = T.Vector3
@@ -15,69 +31,11 @@ function around(p: P, x: number, y = 0, z = 0) {
         .multiply(translation(p.clone().negate()))
 }
 
-// Synchronous scratch only. Results always belong to the caller, so solving
-// the next limb cannot overwrite a matrix or joint from the previous one.
-const bindDir = new T.Vector3(),
-    solvedDir = new T.Vector3(),
-    axis = new T.Vector3()
-const scale = new T.Matrix4(),
-    rotation = new T.Quaternion()
-
-// Rotate a bind segment onto the solved segment, scaling only along its axis.
-export function segment(a: P, b: P, start: P, end: P, out = new T.Matrix4()) {
-    bindDir.subVectors(b, a)
-    solvedDir.subVectors(end, start)
-    const stretch = solvedDir.length() / bindDir.length() - 1
-    bindDir.normalize()
-    const { x, y, z } = bindDir
-    scale.set(
-        1 + x * x * stretch,
-        x * y * stretch,
-        x * z * stretch,
-        0,
-        y * x * stretch,
-        1 + y * y * stretch,
-        y * z * stretch,
-        0,
-        z * x * stretch,
-        z * y * stretch,
-        1 + z * z * stretch,
-        0,
-        0,
-        0,
-        0,
-        1,
-    )
-    rotation.setFromUnitVectors(bindDir, solvedDir.normalize())
-    out.makeRotationFromQuaternion(rotation).multiply(scale)
-    // Map the bind origin a onto start without two translation products.
-    const m = out.elements
-    m[12] = -a.x * m[0] - a.y * m[4] - a.z * m[8] + start.x
-    m[13] = -a.x * m[1] - a.y * m[5] - a.z * m[9] + start.y
-    m[14] = -a.x * m[2] - a.y * m[6] - a.z * m[10] + start.z
-    return out
-}
 const move = (at: P, to: P) => translation(to.clone().sub(at))
 const point = (p: P, m: T.Matrix4) => p.clone().applyMatrix4(m)
 const smooth = (t: number) => t * t * (3 - 2 * t)
 function pulse(frame: number, start: number, peak: number, end: number) {
     return smooth(clamp(frame < peak ? (frame - start) / (peak - start) : (end - frame) / (end - peak)))
-}
-
-// Solve the knee/elbow in the plane through the bend direction. The segment
-// matrices still meet at the joint if a target is just beyond full extension.
-export function bend(a: P, joint: P, b: P, start: P, end: P, pole: P, out = new T.Vector3()) {
-    axis.subVectors(end, start)
-    const d = axis.length()
-    axis.normalize()
-    const upper = a.distanceToSquared(joint),
-        lower = b.distanceToSquared(joint)
-    const along = (upper - lower + d * d) / (2 * d)
-    pole.addScaledVector(axis, -pole.dot(axis)).normalize()
-    return out
-        .copy(start)
-        .addScaledVector(axis, along)
-        .addScaledVector(pole, Math.sqrt(Math.max(0, upper - along * along)))
 }
 
 const contact = 5
@@ -93,20 +51,38 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
         run = f >= frames.run && f < frames.strike,
         travel = walk || run
     const phase = tau * (walk ? (f - frames.walk) / 28 : run ? (f - frames.run) / 24 : 0)
-    const breath = f < frames.walk ? Math.sin((tau * f) / frames.walk) : 0
-    const strike = !r.pack && !bow && r.type !== 'scout' ? f - frames.strike : -1
+    const idle = f < frames.walk ? restingPose(f) : undefined
+    const breath = idle?.breath ?? 0
+    const sway = idle?.sway ?? 0,
+        look = idle?.look ?? 0
+    const engineer = r.type === 'engineer'
+    const melee = !bow && !r.pack && r.type !== 'scout'
+    const extra = f >= frames.extra && f < frames.second
+    const build = engineer && extra
+    const smash = engineer && f >= frames.second && f < frames.leftHit
+    const working = build || smash
+    const compact = melee && extra && !engineer
+    const strike = !melee ? -1 : extra ? f - frames.extra : smash ? f - frames.second : f - frames.strike
+    const drawFrame = bow ? bowFrame(f) : -1
+    const aiming = drawFrame >= 0
+    const pose = bow ? bowPose(r, drawFrame) : undefined
     const wind = pulse(strike, 0, 2, contact)
-    const stroke = pulse(strike, 2, contact, 10)
-    const follow = pulse(strike, contact, 8, 15)
+    const stroke = pulse(strike, 2, contact, r.orc && !r.pike ? 11 : 9)
+    const follow = pulse(strike, contact, r.pike ? 7 : 8, 15)
     const thrust = r.pike || rider
     const attacking = strike > 0 && strike < 15
-    const hit = f >= frames.hit && f < frames.aim ? Math.sin((Math.PI * (f - frames.hit)) / 7) : 0
-    const fall = f >= frames.fall && f < frames.hit ? (f - frames.fall) / 15 : 0
-    const roll = fall * fall * (3 - 2 * fall)
-    // Mounts collapse onto the flank. Pitching them about the hooves
-    // would leave the muzzle and the lance pointing into the sky.
-    const drop = around(v(0, 0, 0), rider ? 0 : -1.52 * roll, 0, (rider ? 1.55 : 0.08) * roll)
-    drop.setPosition(0, (rider ? 52 : 22) * roll, 0)
+    const weight = compact ? 0.58 : 1
+    const hitIndex = f >= frames.leftHit ? f - frames.leftHit : f - frames.hit
+    const hit = hitIndex >= 0 && hitIndex < 8 ? pulse(hitIndex, 0, 2, 7) : 0
+    const side = f >= frames.leftHit ? -1 : 1
+    const shield = r.pike || r.type === 'infantry'
+    const block = shield && f >= frames.second ? pulse(f - frames.second, 0, 2, 7) : 0
+    const brace =
+        shield && f >= frames.brace && f < frames.leftHit ? 0.6 + 0.2 * Math.sin(((f - frames.brace) * tau) / 8) : 0
+    const deliver = r.pack && extra
+    const pass = deliver ? f - frames.extra : -1
+    const reach = pulse(pass, 3, 9, 15)
+    const load = pulse(pass, 0, 3, 7)
     // Transfer weight onto the supporting foot. The rider and saddle share
     // the mount's vertical motion, but only the torso turns with the weapon.
     const wave = travel ? Math.cos(phase) : 0
@@ -118,91 +94,134 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             : run
               ? -7 - 4 * Math.cos(2 * phase - 1.8)
               : -3.5 - 3 * Math.cos(2 * phase)
-        : breath * 0.7
+        : -(idle?.lower ?? 0) * (rider ? 0.46 : 1)
     const shift = v(
-        !rider && travel ? -2.7 * Math.sin(phase) : 0,
-        bob - (rider ? 0 : 3 * wind + 5 * stroke + 3 * follow),
-        rider ? 0 : -4 * wind + 8 * stroke + 2 * follow,
+        !rider && travel ? -2.7 * Math.sin(phase) : -3 * block - 3 * load + (rider ? 0 : 2.9 * sway),
+        bob - (rider ? 0 : 3 * wind + (working ? 12 : 5) * stroke + 3 * follow + 4 * block + 2 * reach),
+        rider ? 0 : weight * (-4 * wind + 8 * stroke + 2 * follow) - 4 * block + 3 * reach,
     )
     const torso = translation(shift).multiply(
         around(
             v(0, 95 + r.rise, 0),
-            (run ? 0.12 : 0) - 0.065 * wind + 0.1 * stroke + 0.09 * follow - 0.27 * hit,
-            -0.095 * wave + 0.18 * wind - 0.24 * stroke - (thrust ? 0.1 : 0.28) * follow,
-            0.055 * hit + (rider ? 0 : 0.023 * wave),
+            (run ? 0.12 : (idle?.lean ?? 0)) -
+                (smash ? 0.18 : 0.09) * wind +
+                (working ? 0.43 : 0.11) * stroke +
+                0.09 * follow -
+                0.27 * hit +
+                0.12 * reach -
+                0.07 * block,
+            -0.095 * wave +
+                0.24 * look +
+                weight * ((r.orc ? 0.29 : 0.2) * wind - 0.24 * stroke - (thrust ? 0.08 : 0.32) * follow) +
+                side * 0.23 * hit +
+                0.28 * load -
+                0.16 * reach,
+            side * 0.15 * hit - 0.09 * block - 0.028 * sway + (rider ? 0 : 0.023 * wave),
         ),
     )
-    const chest = drop.clone().multiply(torso)
+    // Bend at the waist for high shots. The arms are solved against the
+    // world-space bow below, so the bow never receives this pitch twice.
+    if (aiming) torso.multiply(around(v(0, 95, 0), -0.18 * pose!.lift * pose!.rotation.elements[9]!, 0.16 * pose!.lift))
+    const chest = torso
     write(B.chest, chest)
     write(
         B.head,
         chest
             .clone()
             .multiply(
-                around(r.neck, -0.05 * breath - 0.06 * stroke, 0.07 * wave - 0.12 * wind + 0.19 * stroke + 0.14 * follow),
+                around(
+                    r.neck,
+                    (idle?.nod ?? 0) - 0.06 * stroke - (aiming ? 0.38 * pose!.rotation.elements[9]! : 0),
+                    (aiming ? -0.16 * pose!.lift : look) + 0.07 * wave - 0.12 * wind + 0.19 * stroke + 0.14 * follow,
+                ),
             ),
     )
-    const aim = bow && f >= frames.aim
-    const drawFrame = (f - frames.aim) % 20
-    const draw = aim ? clamp((drawFrame - 4) / 14) : 0
-    const tilt = aim ? (f >= frames.elevated ? -0.55 : 0) + 0.15 * Math.sin(Math.PI * clamp(drawFrame / 10)) : 0.53
-    const bowPivot = v(0, 147, 8)
-    const bowRotation = around(bowPivot, tilt, aim ? 0 : -0.21, aim ? -0.05 : -0.42)
-    const grip = arms[0]!.hand,
-        string = arms[1]!.hand
-    const pulled = string.clone().lerp(grip, 0.57 * (1 - draw))
-    const gripTo = point(grip, bowRotation),
-        stringTo = point(pulled, bowRotation)
+    const bowSpace = aiming ? torso.clone().invert() : new T.Matrix4()
     for (const [i, { shoulder, elbow, hand }] of arms.entries()) {
         const base = B.left + 3 * i
         const target = hand.clone()
         let pitch = 0
-        if (bow) target.copy(i ? stringTo : gripTo)
+        if (deliver && !i) {
+            // Reach around the left hip, take the pouch, then present it palm up.
+            const grasp = satchel().add(v(0, 8, 0))
+            if (pass <= 3) target.lerp(grasp, smooth(pass / 3))
+            else if (pass <= 6) target.lerpVectors(grasp, v(-39, 110, 30), smooth((pass - 3) / 3))
+            else if (pass <= 10) target.lerpVectors(v(-39, 110, 30), v(-13, 125, 69), smooth(clamp((pass - 6) / 3)))
+            else target.lerp(v(-13, 125, 69), smooth((15 - pass) / 5))
+            pitch = -0.45 * reach
+            const bag = satchel()
+            const parcel =
+                pass < 3
+                    ? new T.Matrix4()
+                    : pass <= 10
+                      ? move(bag, target.clone().add(v(0, -8, 0)))
+                      : translation(bag).scale(v(0, 0, 0))
+            write(B.parcel, chest.clone().multiply(parcel))
+        } else if (pose) target.copy(i ? pose.hand : pose.grip).applyMatrix4(bowSpace)
         else if (i === 1) {
             pitch = thrust
-                ? 0.13 * stroke + 0.06 * follow - 0.07 * wind + (r.pike ? 1.3 * roll : 0)
+                ? 0.13 * stroke + 0.06 * follow - 0.07 * wind
                 : r.pack
                   ? 0
                   : -0.14 - 0.66 * wind + 1.13 * stroke + 0.82 * follow
             target.z += thrust ? -10 * wind + 23 * stroke + 5 * follow : -9 * wind + 17 * stroke + 4 * follow
             target.y += thrust ? -3 * wind + 7 * stroke + 2 * follow : 23 * wind + 10 * stroke - 7 * follow
-            if (!thrust) target.x -= 12 * follow
+            if (working) {
+                target.set(
+                    hand.x - 14 * stroke,
+                    hand.y + (build ? 31 : 50) * wind - 28 * stroke,
+                    hand.z - 17 * wind + 21 * stroke,
+                )
+                pitch = -0.14 - (build ? 0.65 : 1.08) * wind + (build ? 1.52 : 1.93) * stroke + 0.58 * follow
+            } else if (!thrust) target.x -= (compact ? 3 : 16) * follow
+            if (compact) {
+                target.z = hand.z + (target.z - hand.z) * weight - 9 * stroke
+                target.x -= 5 * (wind + stroke)
+                pitch *= thrust ? 0.65 : 0.82
+            }
+            if (r.pack && deliver) target.y += 6 * reach
             // Carry the staff clear of the ground as the torso pitches forward.
             if (r.pack && travel) target.y += run ? 13 : 3
-        } else if (r.pike || r.type === 'infantry') target.z += 4 * wind + 8 * stroke
+            if (r.pack && idle) target.y += Math.max(0, idle.lower + 54 * idle.lean)
+        } else if (shield) {
+            target.z += weight * (4 * wind + 8 * stroke) - 6 * block - 4 * brace
+            target.y += 11 * block + 6 * brace
+            target.x += 8 * block + 6 * brace
+            pitch = -0.16 * block - 0.07 * brace
+        } else if (working) {
+            target.y += 18 * wind
+            target.z += 12 * stroke - 6 * wind
+        }
         if (!bow && travel && !rider) target.z += (i ? 1 : -1) * (r.pack ? 3 : 6) * wave
         const mid =
-            !bow && (attacking || (travel && !rider))
+            !bow && (attacking || deliver || block || brace || (idle && r.pack) || (travel && !rider))
                 ? bend(shoulder, elbow, hand, shoulder, target, elbow.clone().sub(shoulder))
                 : elbow.clone()
-        if (bow) {
-            if (i === 0)
-                mid.copy(shoulder)
-                    .lerp(target, 0.48)
-                    .add(v(-5, -4, 0))
-            else mid.copy(target).add(v(25, aim ? -4 : -16, -21))
+        if (pose) {
+            const pole = i ? v(1, -0.5, -0.8) : v(-0.6, -1, 0)
+            bend(shoulder, elbow, hand, shoulder, target, pole, mid)
         }
         const transform = (bone: number, m: T.Matrix4) => write(bone, chest.clone().multiply(m))
         transform(base, segment(shoulder, elbow, shoulder, mid))
         transform(base + 1, segment(elbow, hand, mid, target))
-        transform(
-            base + 2,
-            move(hand, target).multiply(
-                bow ? around(hand, tilt, aim ? 0 : -0.21, aim ? -0.05 : -0.42) : around(hand, pitch),
-            ),
-        )
+        if (pose) {
+            const goal = i ? pose.hand : pose.grip
+            const grip = translation(goal).multiply(pose.rotation).multiply(translation(hand.clone().negate()))
+            transform(base + 2, bowSpace.clone().multiply(grip))
+        } else transform(base + 2, move(hand, target).multiply(around(hand, pitch)))
     }
-    if (bow) {
+    if (r.pack && !deliver) write(B.parcel, chest)
+    if (pose) {
+        const space = chest.clone().multiply(bowSpace)
+        const nock = arms[1]!.hand
         for (let i = 0; i < 2; i++) {
-            const end = grip.clone().add(v(0, i ? 70 : -70, -23))
-            write(B.string + i, chest.clone().multiply(segment(end, string, point(end, bowRotation), stringTo)))
+            const end = arms[0]!.hand.clone().add(v(0, i ? 70 : -70, -23))
+            write(B.string + i, space.clone().multiply(segment(end, nock, pose.rotate(end), pose.string)))
         }
-        // The released arrow is simulated separately. Collapse the nock at the grip.
-        const arrow =
-            aim && drawFrame >= 10
-                ? move(string, stringTo).multiply(around(string, tilt, 0, -0.05))
-                : translation(gripTo).scale(v(0, 0, 0))
-        write(B.arrow, chest.clone().multiply(arrow))
+        const arrow = pose.nocked
+            ? translation(pose.string).multiply(pose.rotation).multiply(translation(nock.clone().negate()))
+            : translation(pose.grip).scale(v(0, 0, 0))
+        write(B.arrow, space.multiply(arrow))
     }
     const stride = (i: number, hip: P, joint: P, foot: P, bone: number) => {
         const hind = i >= 2
@@ -225,37 +244,64 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             pitch = Math.sin(tau * swing) * lift * (run ? 0.47 : 0.24)
         } else if (attacking && !i) {
             const forward = smooth(clamp(strike / 4)) - smooth(clamp((strike - 9) / 6))
-            tip.z += 12 * forward
+            tip.z += 12 * weight * forward
             tip.y += 5 * (pulse(strike, 0, 2, 4) + pulse(strike, 9, 12, 15))
         }
         const knee =
-            travel || (attacking && !rider)
+            travel || !!idle || (attacking && !rider)
                 ? bend(hip, joint, foot, root, tip, v(i % 2 ? 0.13 : -0.13, 0, hind ? -1 : 1))
                 : joint.clone().add(v(0, bob * 0.5, 0))
-        write(bone, drop.clone().multiply(segment(hip, joint, root, knee)))
-        write(bone + 1, drop.clone().multiply(segment(joint, foot, knee, tip)))
-        write(bone + 2, drop.clone().multiply(move(foot, tip)).multiply(around(foot, pitch)))
+        write(bone, segment(hip, joint, root, knee))
+        write(bone + 1, segment(joint, foot, knee, tip))
+        write(bone + 2, move(foot, tip).multiply(around(foot, pitch)))
     }
     if (!rider) legs.forEach(({ hip, knee, ankle }, i) => stride(i, hip, knee, ankle, B.hip + 3 * i))
     if (rider) {
-        const back = drop.clone().multiply(translation(v(0, bob, 0)))
+        const back = translation(v(0, bob, 0))
         // Turn at the waist on a thrust. The seat and feet stay in the saddle.
         for (let i = 0; i < 6; i++) write(B.hip + i, back)
         write(B.mount, back)
-        write(B.muzzle, back.clone().multiply(around(v(0, 133, 70), travel ? 0.08 * Math.cos(phase * 2) : 0.04 * breath)))
-        write(B.tail, back.clone().multiply(around(v(0, 127, -72), 0, 0.17 * (travel ? Math.sin(phase) : breath))))
+        write(
+            B.muzzle,
+            back
+                .clone()
+                .multiply(
+                    around(
+                        v(0, 133, 70),
+                        travel ? 0.08 * Math.cos(phase * 2) : 0.08 * breath + (idle?.lean ?? 0),
+                        0.38 * look,
+                    ),
+                ),
+        )
+        write(
+            B.tail,
+            back.clone().multiply(around(v(0, 127, -72), 0, travel ? 0.17 * Math.sin(phase) : 0.31 * sway - 0.38 * look)),
+        )
         r.limbs.forEach(({ hip, joint, foot }, i) => stride(i, hip, joint, foot, B.limb + i * 3))
     }
 }
 let data: Uint16Array<ArrayBuffer> | undefined
-export function troopPoses() {
+function poseData() {
     if (!data) {
         data = new Uint16Array(troops.length * frames.end * bones * 12)
-        for (const r of troops) for (let f = 0; f < frames.end; f++) bakeRow(r, f, data)
+        for (const r of troops) {
+            for (let f = 0; f < frames.end; f++) {
+                if (poseOwners[r.id * frames.end + f] !== r.id) continue
+                if (f < frames.fall || f >= frames.hit) bakeRow(r, f, data)
+            }
+        }
+        for (const r of troops) bakeFalls(data, bones, r.id * frames.end, r)
     }
-    const texture = new T.DataTexture(data, bones * 3, frames.end * troops.length, T.RGBAFormat, T.HalfFloatType)
+    return data
+}
+export function troopPoses() {
+    const texture = new T.DataTexture(poseData(), bones * 3, frames.end * troops.length, T.RGBAFormat, T.HalfFloatType)
     texture.needsUpdate = true
     return texture
+}
+
+export function launchSocket(r: TroopRig, shot: Launch, base: number) {
+    return bowSocket(poseData(), r.id * frames.end, r, shot, base)
 }
 
 export class TroopMotion {
@@ -264,7 +310,7 @@ export class TroopMotion {
     incline = 0
     blend = 0
     private history = new WeakMap<Soldier, GaitState & { hp: number; hit: number }>()
-    sample(r: TroopRig, s: Soldier, time: number, interpolate = true, offset = 0) {
+    sample(r: TroopRig, s: Soldier, time: number, interpolate = true, offset = 0, detail = 0) {
         let state = this.history.get(s)
         if (!state) {
             state = { hp: s.hp, hit: -Infinity, shift: 0 }
@@ -276,26 +322,41 @@ export class TroopMotion {
         this.incline = this.blend = 0
         const start = r.id * frames.end
         const speed = s.vx * s.vx + s.vy * s.vy
+        const combat = s.state === 'fight' || s.state === 'assault'
+        const age = time - (s.impact?.time ?? state.hit)
+        const blocked = s.impact?.shield && (r.pike || r.type === 'infantry')
+        const windup = 0.2 + 0.05 * offset
+        const ready = !s.moving && (combat || s.task) && s.attackTimer > 0 && s.attackTimer <= windup
         let frame = 0
-        if (s.state === 'dead') frame = frames.fall + Math.round(15 * clamp((time - s.deathTime) / 0.8))
-        else if (r.bow && (s.swing > 0 || (!s.moving && s.state === 'fight' && s.aim > 0))) {
-            const draw = s.arrows > 0 ? Math.round(clamp(1 - s.swing / 0.7) * 19) : 0
-            frame = frames.aim + draw
-            this.incline = start + frames.elevated + draw
-            this.blend = Math.fround(clamp(s.aim / 0.55))
-        } else if (s.swing > 0) frame = frames.strike + contact + Math.round((15 - contact) * clamp(1 - s.swing / 0.45))
-        else if (
-            !s.moving &&
-            !r.bow &&
-            !r.pack &&
-            r.type !== 'scout' &&
-            (s.state === 'fight' || s.state === 'assault') &&
-            s.attackTimer > 0 &&
-            s.attackTimer <= 0.2
-        )
-            frame = frames.strike + Math.round(contact * (1 - s.attackTimer / 0.2))
-        else if (time - state.hit < 0.36) frame = frames.hit + Math.round(7 * clamp((time - state.hit) / 0.36))
-        else if (speed > 0.04 || s.moving) {
+        if (s.state === 'dead') return sampleFall(this, s, time, start, r.rider, offset)
+        else if (age >= 0 && age < 0.36 && (blocked || s.swing <= 0.35)) {
+            const recoil = blocked ? frames.second : (s.impact?.side ?? 0) < 0 ? frames.leftHit : frames.hit
+            frame = recoil + Math.round((7 * age) / 0.36)
+        } else if (r.bow && (s.swing >= 0.55 || (s.arrows > 0 && (s.swing > 0 || (!s.moving && combat))))) {
+            aimRows(this, start, s.aim, s.swing, s.arrows > 0)
+            return
+        } else if (r.pack && s.task === 'deliver' && !s.moving) {
+            const elapsed = Math.max(0, time - (s.deliveryStart ?? 0) - offset * 0.3)
+            const pass = (elapsed * 10) % 16
+            const index = Math.floor(pass)
+            frame = frames.extra + index
+            // Interpolate the free hand. At hand-off the parcel changes ownership
+            // in one frame, so never interpolate its hidden transform across that edge.
+            if (index !== 10 && index !== 15) {
+                this.incline = start + frame + 1
+                this.blend = Math.fround(pass - index)
+            }
+        } else if (!r.bow && !r.pack && r.type !== 'scout' && (s.swing > 0 || ready)) {
+            // Vary preparation and recovery, keeping contact on the damage tick.
+            const fraction = s.swing > 0 ? clamp((0.45 - s.swing) / (0.45 - offset * 0.06)) : 0
+            const index =
+                s.swing > 0
+                    ? contact + Math.round((15 - contact) * fraction)
+                    : Math.round(contact * (1 - s.attackTimer / windup))
+            const close = (s.crowding ?? 0) >= 0.45 && r.type !== 'engineer'
+            frame =
+                (s.task === 'demolish' ? frames.second : s.task === 'build' || close ? frames.extra : frames.strike) + index
+        } else if (speed > 0.04 || s.moving) {
             this.travelling = true
             const phase = gaitPhase(state, s, speed, r.rider, r.scale, offset)
             const run = state.running
@@ -310,7 +371,9 @@ export class TroopMotion {
                 this.incline = start + first + ((index + 1) % count)
                 this.blend = pose - Math.floor(pose)
             }
-        } else frame = (Math.floor(time * 6) + s.id * 5) % frames.walk
+        } else if (combat && (r.type === 'infantry' || r.pike))
+            frame = frames.brace + ((Math.floor(time * 5) + s.id * 3) % 8)
+        else return restRows(this, start, s, time, offset, detail)
         this.row = start + frame
     }
 }

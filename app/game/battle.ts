@@ -1468,6 +1468,14 @@ function damageSoldier(battle: Battle, target: Soldier, amount: number, attacker
     if (target.state === 'dead') return
     // 時間帯の被ダメージ補正（no-life-kingの減衰倍率: 昼の魔王軍×1.5、夜の人間×1.3）。槍兵は守りが堅く、歩兵と槍兵は正面からの矢を盾で受ける。
     const shield = (target.type === 'infantry' || target.type === 'pikeman') && arrowFrom && shieldFaces(target, arrowFrom) ? SHIELD.damageTaken : 1
+    const source = attacker ?? arrowFrom
+    if (source) {
+        const dx = source.x - target.x, dy = source.y - target.y
+        const distance = Math.max(.01, Math.hypot(dx, dy))
+        const c = Math.cos(target.heading), sn = Math.sin(target.heading)
+        const side = (dx * c - dy * sn) / distance, front = (dx * sn + dy * c) / distance
+        target.impact = { time: battle.time, side, front, shield: shield < 1 }
+    }
     target.hp -= amount * getTimeDecayMultiplier(target.owner, battle.dayTime) * (target.type === 'pikeman' ? PIKEMAN.damageTaken : 1) * shield
     if (target.hp <= 0) {
         target.hp = 0
@@ -2009,7 +2017,7 @@ function attack(battle: Battle, s: Soldier, target: Soldier) {
         s.arrows--
         // 弓の位置（体の少し前）から、相手の着弾時の位置を狙って放つ。遠いほど散らばる。
         const forward = { x: Math.sin(s.heading) * 1.6, y: Math.cos(s.heading) * 1.6 }
-        launchArrow(battle, s.owner, s.x + forward.x, s.y + forward.y, 5.2, target, damage, ARROW_AIM.spread * battle.weather.effect.arrowSpread)
+        launchArrow(battle, s.owner, s.x + forward.x, s.y + forward.y, 5.2, target, damage, ARROW_AIM.spread * battle.weather.effect.arrowSpread, -1, s)
         s.swing = .7
         return
     }
@@ -2021,7 +2029,7 @@ function attack(battle: Battle, s: Soldier, target: Soldier) {
 }
 
 /** 放物線の矢を放つ。着弾までの時間から相手の位置を予測し、そこへ届くように撃つ。建設物を狙うときは constructionId を渡す。 */
-function launchArrow(battle: Battle, owner: Army, x: number, y: number, z: number, target: Soldier | Pick<Soldier, 'id' | 'x' | 'y' | 'vx' | 'vy'>, damage: number, spreadRate: number, constructionId = -1) {
+function launchArrow(battle: Battle, owner: Army, x: number, y: number, z: number, target: Soldier | Pick<Soldier, 'id' | 'x' | 'y' | 'vx' | 'vy'>, damage: number, spreadRate: number, constructionId = -1, archer?: Soldier) {
     // 押し合いで押し出された兵は速く動いて見えるので、予測に使う速さは兵種の速さで頭打ちにする。
     const speed = Math.hypot(target.vx, target.vy), cap = 'type' in target ? UNIT_STATS[target.owner][target.type].speed * VELOCITY_CAP : Infinity
     const lead = speed > cap ? cap / speed : 1
@@ -2037,6 +2045,7 @@ function launchArrow(battle: Battle, owner: Army, x: number, y: number, z: numbe
     const block = constructionId < 0 ? coverBlock(battle, x, y, tx, ty) : undefined
     if (block) { flight *= Math.hypot(block.x - x, block.y - y) / Math.max(1, distance); toX = block.x; toY = block.y }
     battle.arrows.push({
+        release: archer ? { id: archer.id, x: archer.x, y: archer.y, heading: archer.heading, aim: archer.aim } : undefined,
         owner, fromX: x, fromY: y, fromZ: z, peak: ARROW_ARC.base + distance * ARROW_ARC.perDistance,
         toX, toY, targetId: block ? -1 : target.id, constructionId, blocked: !!block, damage, time: 0, duration: flight,
     })
@@ -2071,7 +2080,7 @@ function attackConstruction(battle: Battle, s: Soldier, site: Construction, poin
     if (s.type === 'archer') {
         if (s.arrows <= 0) return
         s.arrows--
-        launchArrow(battle, s.owner, s.x, s.y, 5.2, { id: -1, x: point.x, y: point.y, vx: 0, vy: 0 }, base * CONSTRUCTION_DAMAGE.arrow, .03, site.id)
+        launchArrow(battle, s.owner, s.x, s.y, 5.2, { id: -1, x: point.x, y: point.y, vx: 0, vy: 0 }, base * CONSTRUCTION_DAMAGE.arrow, .03, site.id, s)
         s.swing = .7
         return
     }
@@ -2088,9 +2097,12 @@ function attackConstruction(battle: Battle, s: Soldier, site: Construction, poin
 const launchPitch = (distance: number) => Math.atan2(4 * (ARROW_ARC.base + distance * ARROW_ARC.perDistance), Math.max(1, distance))
 
 function updateSoldier(battle: Battle, s: Soldier, dt: number) {
+    if (s.type === 'engineer' && s.swing <= dt) s.task = undefined
+    if (s.crowding && s.swing <= dt) s.crowding = 0
     if (s.desertion) { updateDeserter(battle, s, dt); return }
     const stats = UNIT_STATS[s.owner][s.type]
     const squad = battle.squadById.get(s.squadId)!
+    s.tired = squad.stamina < STAMINA.tiredBelow
     const escort = escortPoint(battle, s, squad)
     // 敵を追う範囲は本来の持ち場から測る（持ち場のない指示なら隊長のまわりの持ち場から）。歩く先は隊長のまわりの持ち場。
     const slot = slotPosition(battle, s, squad) ?? escort
@@ -2155,6 +2167,10 @@ function updateSoldier(battle: Battle, s: Soldier, dt: number) {
         const distance = Math.hypot(target.x - s.x, target.y - s.y)
         const reach = s.type === 'archer' ? stats.range : stats.range + stats.radius + targetStats.radius
         if (s.type === 'archer') s.aim = distance <= reach ? launchPitch(distance) : 0
+        // 接触するほど振りを小さくし、振り抜き中は同じ振り幅を保つ。
+        if (s.type !== 'archer' && distance <= reach && !s.swing) {
+            s.crowding = Math.min(1, (reach - distance) / Math.max(1, stats.range))
+        }
         if (s.type === 'archer' && target.type !== 'archer' && distance < 22) {
             // 弓兵は近づかれたら下がって距離を取る。
             moveToward(battle, s, s.x - (target.x - s.x) / distance * 12, s.y - (target.y - s.y) / distance * 12, dt, .8)
@@ -2189,6 +2205,7 @@ function updateSoldier(battle: Battle, s: Soldier, dt: number) {
         const reach = s.type === 'archer' ? stats.range : stats.range + stats.radius + TILE_PX / 2 + 1
         if (s.type === 'archer') s.aim = distance <= reach ? launchPitch(distance) : 0
         if (distance <= reach) {
+            if (s.type === 'engineer') s.task = 'demolish'
             s.heading = Math.atan2(p.x - s.x, p.y - s.y)
             if (s.attackTimer <= 0) {
                 attackConstruction(battle, s, site, p)
@@ -2264,6 +2281,7 @@ function work(battle: Battle, s: Soldier, squad: Squad) {
     if (!site || (!occupying && site.complete && site.hp >= site.maxHp)) return
     const p = nearestCell(site, s)
     if (Math.hypot(p.x - s.x, p.y - s.y) > 1) s.heading = Math.atan2(p.x - s.x, p.y - s.y)
+    s.task = 'build'
     if (occupying) site.occupiers += staminaFactor(squad)
     else site.workers += staminaFactor(squad)
     if (s.attackTimer <= 0) { s.swing = .45; s.attackTimer = .9 + battle.random() * .5 }
@@ -2283,9 +2301,17 @@ function separate(battle: Battle, s: Soldier) {
     const count = battle.hash.collectContacts(s, r + 3.5 + PIKEMAN.wallMargin, r + LARGEST_RADIUS + PIKEMAN.wallMargin, nearToSeparate)
     if (!count) return
     const leaderId = battle.squadById.get(s.squadId)?.leaderId
+    // 攻撃開始のフレームも対象にし、振り抜き中に振り幅が変わるのを防ぐ。
+    const braced = s.state === 'fight' && !s.moving && (!s.swing || s.swing === .45) &&
+        (s.type === 'infantry' || s.type === 'pikeman' || s.type === 'cavalry')
     let px = 0, py = 0, wx = 0, wy = 0
     for (let k = 0; k < count; k++) {
         const o = nearToSeparate[k]!
+        // 押し合い用の候補を再利用する。槍兵同士など、すり抜ける味方も含める。
+        if (braced && o.owner === s.owner) {
+            const d2 = (o.x - s.x) ** 2 + (o.y - s.y) ** 2
+            if (d2 < 6.25 * r * r) s.crowding = Math.max(s.crowding ?? 0, 1 - d2 / (8 * r * r))
+        }
         // 歩いている隊長は自分の部隊の兵には押されない（兵が道を譲る）。押し戻されると部隊ごと進めなくなる。
         if (s.id === leaderId && s.state === 'advance' && o.squadId === s.squadId) continue
         const pike = s.type === 'pikeman' || o.type === 'pikeman'
@@ -2395,6 +2421,10 @@ function restocked(battle: Battle, squad: Squad) {
 function updateSupplies(battle: Battle, dt: number) {
     for (const squad of battle.squads) {
         const members = battle.members.get(squad.id)!
+        if (squad.type === 'supply') for (const s of members) {
+            if (s.task !== 'deliver' || s.moving) s.deliveryStart = battle.time
+            s.task = undefined
+        }
         if (squad.order === 'resupply') {
             // 向かっていた拠点が壊れた（敵に占領された）ら、改めて最寄りの補給先へ。
             const site = squad.depotId >= 0 ? battle.constructionById.get(squad.depotId) : undefined
@@ -2462,6 +2492,7 @@ function updateSupplies(battle: Battle, dt: number) {
             squad.supplies--
             squad.servingId = target.id
         }
+        for (const s of members) s.task = 'deliver'
         // SUPPLY_DURATION 秒かけて、矢と体力を満タンにする。
         const targetMembers = battle.members.get(target.id)!
         giveArrows(targetMembers, target.maxArrows * dt / SUPPLY_DURATION)

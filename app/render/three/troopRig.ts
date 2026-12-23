@@ -7,6 +7,8 @@ import type { Army, UnitType } from '../../types/game'
 export const point = (x: number, y: number, z: number) => new T.Vector3(x, y, z)
 // Shared by the staff mesh and contact solver, in rest-space centimetres.
 export const staffTip = (hand: T.Vector3) => point(hand.x, 7, hand.z + 14)
+// Pack carriers use the archer's otherwise unused projectile joint for a satchel.
+export const satchel = () => point(-30, 99, -12)
 export const B = {
     chest: 0,
     head: 1,
@@ -14,6 +16,7 @@ export const B = {
     right: 5,
     hip: 8,
     arrow: 14,
+    parcel: 14,
     string: 15,
     mount: 17,
     muzzle: 18,
@@ -45,7 +48,7 @@ function skeleton(owner: Army, type: UnitType, id: number) {
         const left = s < 0
         const shoulder = point(s * 21 * wide, shoulderY, lean + (left ? 5 : -5))
         let hand = point(s * 28 * wide, 113 + rise, 36)
-        if (bow) hand = left ? point(-9, 144, 68) : point(3, 148, 10)
+        if (bow) hand = left ? point(-7, 144, 68) : point(-7, 148, 10)
         else if (rider) hand = left ? point(-12, 175, 43) : type === 'scout' ? point(13, 175, 42) : point(34 * wide, 181, 31)
         else if (pack) hand = left ? point(-17, 121, lean + 23) : point(33, 106, 35)
         else if (type === 'engineer') hand = left ? point(-21, 92, 28) : point(34 * wide, 112, 34)

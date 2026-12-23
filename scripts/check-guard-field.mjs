@@ -100,9 +100,17 @@ try {
             z = guard.geometry.attributes.guardRoot.getZ(0)
         const soldier = battle.soldiers.find((s) => Math.abs(s.x - x) < 0.01 && Math.abs(s.y - z) < 0.01)
         const poses = []
+        // Terrain correction redirects nearby soldiers to temporary rows.
+        // Resolve the original clip address just as in check-troop-field.
+        const shader = { uniforms: {}, vertexShader: '', fragmentShader: '' }
+        guard.material.onBeforeCompile(shader)
+        const texture = shader.uniforms.guardBones.value
+        const sources = texture.userData.contactSources
+        const first = texture.image.height - sources.length
         const frame = async () => {
             await window.waitFrames(3)
-            poses.push(guard.geometry.attributes.guardRoot.getW(0))
+            const row = guard.geometry.attributes.guardRoot.getW(0)
+            poses.push(row < first ? row : sources[row - first])
         }
         soldier.state = 'fight'
         soldier.moving = false

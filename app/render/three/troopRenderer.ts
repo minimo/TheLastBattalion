@@ -255,6 +255,7 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
     const poses = troopPoses()
     const guardContact = new ContactPoses(base.poses)
     const troopContact = new ContactPoses(poses)
+    const bowDrops = new Map<number, number>()
     const weights = new Map<Soldier, number>()
     const material = new THREE.MeshStandardMaterial({ vertexColors: true })
     const closeMaterial = material.clone()
@@ -343,7 +344,9 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
         return result
     }
     return {
+        bowDrop: (id: number) => bowDrops.get(id) ?? 0,
         select(soldiers: Soldier[], visibility: Visibility, view?: ArmyView, visible?: (s: Soldier) => boolean) {
+            if (bowDrops.size) bowDrops.clear()
             if (atlas && atlas.map !== closeMaterial.map) {
                 closeMaterial.map = atlas.map
                 closeMaterial.color.setScalar(1 / 0.8)
@@ -438,15 +441,17 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
             if (level !== 4) previous.set(s, level)
             else if (previous.has(s)) previous.delete(s)
             const seed = troopSeed(s.id)
+            const weight = level < 3 && !shadowOnly ? (weights.get(s) ?? 0) : 0
             if (rig.id === -1) {
-                motion.sample(base.clips, s, time, surface, level < 4, gaitOffset(seed))
-                if (level < 3 && !shadowOnly)
-                    guardContact.adjust(rig, s, time, surface, seed, motion, weights.get(s) ?? 0, cast)
+                motion.sample(base.clips, s, time, surface, level < 4, gaitOffset(seed), weight)
+                if (weight > 0) guardContact.adjust(rig, s, time, surface, seed, motion, weight, cast)
                 batch(level, cast, rig).write(s, y, seed, motion, shadowOnly)
             } else {
-                movement.sample(rig, s, time, level < 4, gaitOffset(seed))
-                if (level < 3 && !shadowOnly)
-                    troopContact.adjust(rig, s, time, surface, seed, movement, weights.get(s) ?? 0, cast)
+                movement.sample(rig, s, time, level < 4, gaitOffset(seed), weight)
+                if (weight > 0) {
+                    const drop = troopContact.adjust(rig, s, time, surface, seed, movement, weight, cast)
+                    if (drop && rig.bow) bowDrops.set(s.id, drop)
+                }
                 batch(level, cast, rig).write(s, y, seed, movement, shadowOnly)
             }
             return level

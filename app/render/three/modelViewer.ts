@@ -1,3 +1,4 @@
+import { fallDuration, fallRate } from './troopFall'
 import * as T from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
@@ -7,10 +8,31 @@ import { createArmyVisibility, type ArmyView } from './armyVisibility'
 import { createUnitMaterial } from './unitMaterial'
 import { createGuardCore } from './guardModel'
 import { rigs, type TroopRig } from './troopRig'
+import { launchWidth } from './archery'
+import { launchSocket } from './troopMotion'
+import { gaitOffset, troopSeed } from './troopVariation'
+import { createArrowGeometry } from './unitModels'
 import { strideLength } from './troopGait'
 import { METER } from '../../game/dimensions'
 
-export type ViewerMotion = 'idle' | 'ready' | 'walk' | 'run' | 'attack' | 'hit' | 'death'
+export type ViewerMotion =
+    | 'idle'
+    | 'tired'
+    | 'ready'
+    | 'walk'
+    | 'run'
+    | 'attack'
+    | 'close'
+    | 'build'
+    | 'demolish'
+    | 'deliver'
+    | 'block'
+    | 'hit'
+    | 'hitLeft'
+    | 'death'
+    | 'deathRear'
+    | 'deathLeft'
+    | 'deathRight'
 export type ViewerLod = 'auto' | 0 | 1 | 2 | 3 | 4
 
 export interface ViewerSettings {
@@ -20,7 +42,7 @@ export interface ViewerSettings {
     lod: ViewerLod
     /** 兵士ID。体格・配色・歩調の個体差を決める。 */
     id: number
-    /** 弓の仰角（ラジアン、0〜0.55）。 */
+    /** 弓の仰角（ラジアン、0〜π/2）。 */
     aim: number
 }
 
@@ -49,7 +71,7 @@ export const canAttack = (owner: Army, type: UnitType) => {
     const rig = rigs[owner][type]
     return !rig.pack && type !== 'scout'
 }
-export const canReady = (owner: Army, type: UnitType) => isGuard(rigs[owner][type]) || rigs[owner][type].bow
+export const canReady = (owner: Army, type: UnitType) => type === 'infantry' || type === 'pikeman' || rigs[owner][type].bow
 
 export function createModelViewer(canvas: HTMLCanvasElement) {
     const renderer = new T.WebGLRenderer({ canvas, antialias: true })
@@ -81,7 +103,8 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
     gridMaterial.transparent = true
     gridMaterial.opacity = 0.44
     const group = new T.Group()
-    scene.add(group, light, new T.HemisphereLight(0xdceaff, 0x796c5b, 1.85), floor, grid)
+    const arrow = new T.Mesh(createArrowGeometry(), new T.MeshStandardMaterial({ vertexColors: true }))
+    scene.add(arrow, group, light, new T.HemisphereLight(0xdceaff, 0x796c5b, 1.85), floor, grid)
 
     const camera = new T.PerspectiveCamera(34, 1, 0.1, 2000)
     const controls = new OrbitControls(camera, canvas)
@@ -108,16 +131,28 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
             case 'walk':
             case 'run':
                 return strideLength(rig.rider, motion === 'run', rig.scale) / speeds[motion]
+            case 'deliver':
+                return 1.6
             case 'idle':
-                return guard ? clips.Idle.frames / 60 : 2
+                return 12.8
+            case 'tired':
+                return 2
             case 'ready':
-                return guard ? clips.Block.frames / 60 : 1
+                return rig.bow ? 1 : 1.6
+            case 'close':
+            case 'build':
+            case 'demolish':
             case 'attack':
                 return rig.bow ? BOW_SWING + 0.3 : WINDUP + SWING + 0.35
+            case 'block':
+            case 'hitLeft':
             case 'hit':
                 return 1
+            case 'deathRear':
+            case 'deathLeft':
+            case 'deathRight':
             case 'death':
-                return (guard ? clips.Fall.frames / 60 : 0.8) + 1.4
+                return (guard ? clips.Fall.frames / 60 : fallDuration(rig.rider)) + 1.4
         }
     }
 
@@ -170,7 +205,7 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
     function pose(rig: TroopRig, t: number, cycle: number) {
         const s = soldier(rig)
         let phase = ''
-        let hitAt: number | undefined
+        const offset = gaitOffset(troopSeed(s.id))
         switch (settings.motion) {
             case 'walk':
             case 'run': {
@@ -180,18 +215,32 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
                 break
             }
             case 'idle':
-                phase = '待機'
+                phase = (t >= 3.2 && t < 6.4) || t >= 9.6 ? '周囲を警戒' : '待機'
+                break
+            case 'tired':
+                s.tired = true
+                phase = '疲労'
                 break
             case 'ready':
                 s.state = 'fight'
                 phase = rig.bow ? '弓を構える' : '盾を構える'
                 break
+            case 'deliver':
+                s.task = 'deliver'
+                s.deliveryStart = 10 - offset * 0.3
+                phase = t < 0.4 ? '腰袋を取る' : t < 1.1 ? '物資を差し出す' : '手を戻す'
+                break
+            case 'close':
+            case 'build':
+            case 'demolish':
             case 'attack':
+                if (settings.motion === 'close') s.crowding = 1
+                if (settings.motion === 'build' || settings.motion === 'demolish') s.task = settings.motion
                 s.state = 'fight'
                 if (rig.bow) {
                     s.swing = Math.max(0, BOW_SWING - t)
                     phase = s.swing > 0.35 ? '発射 → 弓を下ろす' : s.swing > 0 ? 'つがえて引く' : '引き絞り'
-                } else if (t < WINDUP) {
+                } else if (t + 1e-8 < WINDUP) {
                     s.attackTimer = WINDUP - t
                     phase = '振りかぶり'
                 } else if (t < WINDUP + SWING) {
@@ -199,18 +248,41 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
                     phase = t < WINDUP + 0.06 ? '命中' : '振り抜き → 復帰'
                 } else phase = '構え直し'
                 break
+            case 'block':
+            case 'hitLeft':
             case 'hit':
-                hitAt = 0.1
-                phase = t < hitAt ? '被弾前' : '被弾'
+                s.impact = { time: 10.1, side: settings.motion === 'hitLeft' ? -1 : 1, shield: settings.motion === 'block' }
+                phase = t < 0.1 ? '被弾前' : s.impact.shield ? '盾受け' : '被弾'
                 break
+            case 'deathRear':
+            case 'deathLeft':
+            case 'deathRight':
             case 'death':
                 s.state = 'dead'
                 s.deathTime = 0.15
-                phase = t < s.deathTime ? '被弾前' : t < cycle - 1.4 ? '転倒' : '戦死'
+                s.impact = {
+                    time: s.deathTime,
+                    shield: false,
+                    front: settings.motion === 'death' ? 1 : settings.motion === 'deathRear' ? -1 : 0,
+                    side: settings.motion === 'deathLeft' ? -1 : settings.motion === 'deathRight' ? 1 : 0,
+                }
+                const progress = ((t - s.deathTime) * fallRate(offset)) / (cycle - 1.4)
+                phase =
+                    progress < 0
+                        ? '被弾前'
+                        : progress < 0.24
+                          ? '被弾'
+                          : progress < 0.55
+                            ? '体勢を崩す'
+                            : progress < 0.74
+                              ? '転倒'
+                              : progress < 1
+                                ? '着地'
+                                : '戦死'
                 if (t < s.deathTime) s.state = 'hold'
                 break
         }
-        return { s, phase, hitAt }
+        return { s, phase }
     }
 
     function render(): ViewerFrame {
@@ -218,7 +290,7 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
         const cycle = cycleOf(rig, settings.motion)
         const progress = ((clock % 1) + 1) % 1
         const t = progress * cycle
-        const { s, phase, hitAt } = pose(rig, t, cycle)
+        const { s, phase } = pose(rig, t, cycle)
         const height = canvas.clientHeight || 720
         autoView.viewportHeight = height
         let view = autoView
@@ -230,14 +302,13 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
         }
         visibility.prepare([s], flat, 0, () => rig.radius, view)
         army.select([s], visibility, view)
-        // 被弾の姿勢は体力が減った時刻から数える。直前の体力を一度渡してから減らす。
-        const time = s.state === 'dead' ? t : t + 10
-        if (hitAt !== undefined && t >= hitAt) {
-            army.write(s, 0, hitAt + 10, flat, visibility, true)
-            army.finish()
-            s.hp = 90
-            army.write(s, 0, hitAt + 10, flat, visibility, true)
-            army.finish()
+        const time = settings.motion.startsWith('death') || settings.motion === 'idle' || s.tired ? t : t + 10
+        arrow.visible = rig.bow && settings.motion === 'attack' && t < 0.18
+        if (arrow.visible) {
+            const { nock, axis, scale } = launchSocket(rig, s, 0)
+            arrow.position.copy(nock).addScaledVector(axis, 2.4 * scale + 65 * t)
+            arrow.scale.set(scale * launchWidth, scale * launchWidth, scale)
+            arrow.lookAt(nock.copy(arrow.position).add(axis))
         }
         const level = army.write(s, 0, time, flat, visibility, true)
         army.finish()
@@ -250,11 +321,16 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
     function frame(angle: number) {
         const rig = rigs[settings.owner][settings.type]
         const long = rig.rider || rig.pike
-        const y = rig.height * 0.5
-        const z = long ? rig.height * 0.25 : 0
-        const distance = rig.height * (long ? 3.4 : 2.6) * Math.max(1, 1.2 / camera.aspect)
+        const falling = settings.motion.startsWith('death')
+        const y = rig.height * (falling ? 0.34 : 0.5)
+        const z = long && !falling ? rig.height * 0.25 : 0
+        const distance = rig.height * (falling ? 3.9 : long ? 3.4 : 2.6) * Math.max(1, 1.2 / camera.aspect)
         controls.target.set(0, y, z)
-        camera.position.set(distance * Math.sin(angle), y + distance * 0.16, z + distance * Math.cos(angle))
+        camera.position.set(
+            distance * Math.sin(angle),
+            y + distance * (falling ? 0.42 : 0.16),
+            z + distance * Math.cos(angle),
+        )
         controls.minDistance = rig.height * 0.4
         controls.maxDistance = rig.height * 90
         controls.update()
@@ -276,8 +352,10 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
         update(next: Partial<ViewerSettings>) {
             const changedUnit = (next.owner && next.owner !== settings.owner) || (next.type && next.type !== settings.type)
             if (next.motion && next.motion !== settings.motion) clock = 0
+            const reframe = next.motion && next.motion.startsWith('death') !== settings.motion.startsWith('death')
             settings = { ...settings, ...next }
-            if (changedUnit) frame(Math.atan2(camera.position.x - controls.target.x, camera.position.z - controls.target.z))
+            if (changedUnit || reframe)
+                frame(Math.atan2(camera.position.x - controls.target.x, camera.position.z - controls.target.z))
         },
         /** 周期の割合で進める。 */
         advance(seconds: number) {
@@ -288,12 +366,30 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
             clock = progress
         },
         /** 攻撃の命中、被弾、転倒の瞬間へ移る。 */
+        seekFall(fraction: number) {
+            const cycle = cycleOf(rigs[settings.owner][settings.type], settings.motion)
+            clock = (0.15 + (fraction * (cycle - 1.4)) / fallRate(gaitOffset(troopSeed(settings.id)))) / cycle
+        },
         seekKey() {
             const rig = rigs[settings.owner][settings.type]
             const cycle = cycleOf(rig, settings.motion)
-            const at = { attack: rig.bow ? 0 : WINDUP + 1e-4, hit: 0.1 + 0.1, death: cycle - 1.4 }[
-                settings.motion as 'attack' | 'hit' | 'death'
-            ]
+            const keys: Partial<Record<ViewerMotion, number>> = {
+                attack: rig.bow ? 0 : WINDUP + 1e-4,
+                close: WINDUP + 1e-4,
+                build: WINDUP + 1e-4,
+                demolish: WINDUP + 1e-4,
+                deliver: 0.95,
+                block: 0.21,
+                hit: 0.21,
+                hitLeft: 0.21,
+                idle: 4.8,
+                tired: 1.5,
+                death: cycle - 0.6,
+                deathRear: cycle - 0.6,
+                deathLeft: cycle - 0.6,
+                deathRight: cycle - 0.6,
+            }
+            const at = keys[settings.motion]
             if (at !== undefined) clock = at / cycle
         },
         frame,
@@ -304,6 +400,8 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
             army.destroy()
             disposeTextures()
             material.dispose()
+            arrow.geometry.dispose()
+            arrow.material.dispose()
             floor.geometry.dispose()
             ;(floor.material as T.Material).dispose()
             grid.dispose()

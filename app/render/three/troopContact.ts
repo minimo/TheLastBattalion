@@ -2,7 +2,7 @@ import { DataUtils, Matrix4, Quaternion, Vector3, type DataTexture } from 'three
 import { METER } from '../../game/dimensions'
 import type { Soldier } from '../../types/game'
 import { B, staffTip, type TroopRig } from './troopRig'
-import { bend, segment } from './troopMotion'
+import { bend, segment } from './troopJoints'
 import { packPose, poseRows } from './troopVariation'
 
 type Surface = (x: number, z: number) => number
@@ -12,7 +12,13 @@ type Track = { feet: Plant[]; time: number; x: number; z: number; gait: number; 
 
 export const contactLimit = 12
 const up = new Vector3(0, 1, 0)
-const maxGrade = Math.tan(Math.PI / 10)
+const maxGrade = Math.tan((32 * Math.PI) / 180)
+const guardGrade = Math.tan(Math.PI / 18)
+const stepLimit = 0.22
+// Prefer the side of a tread that does not cross the riser.
+function tread(a: number, b: number) {
+    return Math.abs(a - b) < 0.12 ? (a + b) / 2 : Math.abs(a) < Math.abs(b) ? a : b
+}
 const clamp = (v: number, limit: number) => Math.max(-limit, Math.min(limit, v))
 const angle = (v: number) => Math.atan2(Math.sin(v), Math.cos(v))
 // A stationary pose can span several render frames. Recheck the actual terrain
@@ -27,10 +33,11 @@ class RestPose {
     incline = 0
     blend = 0
     weight = 0
+    drop = 0
     gx = 0
     gz = 0
     height = 0
-    readonly probes = new Float64Array(4 * 3) // four hooves or two feet and a staff
+    readonly probes = new Float64Array(4 * 5 * 3) // centre and four neighbours of each hoof
     count = 0
 
     matches(
@@ -117,7 +124,7 @@ function stabilize(p: Plant, sole: Vector3, s: Soldier, c: number, sn: number, w
             p.dx *= scale
             p.dz *= scale
         }
-        p.turn = clamp(angle(p.heading - s.heading), 0.42)
+        p.turn = clamp(angle(p.heading - s.heading), 0.85)
         p.mix = 1
     } else {
         p.held = false
@@ -138,10 +145,12 @@ export class ContactPoses {
         source: new Vector3(),
         sole: new Vector3(),
         turn: 0,
+        rise: 0,
         boot: new Matrix4(),
         root: new Vector3(),
         goal: new Vector3(),
     }))
+    private readonly local = new Matrix4()
     private readonly tilt = new Matrix4()
     private readonly rotation = new Matrix4()
     private readonly offset = new Matrix4()
@@ -157,6 +166,9 @@ export class ContactPoses {
     private readonly data: Uint16Array
     private readonly pose: Matrix4[]
     private readonly sample: Float32Array
+    // Keep the baked frame identifiable in inspection tools after the GPU
+    // row has been redirected to a temporary terrain correction.
+    private readonly sourceRows = new Float32Array(contactLimit)
     private readonly pending = new Set<number>()
     private uploaded = false
     private used = 0
@@ -167,6 +179,7 @@ export class ContactPoses {
     constructor(private readonly texture: DataTexture) {
         const image = texture.image
         this.start = image.height
+        texture.userData.contactSources = this.sourceRows
         this.size = image.width * 4
         if (this.start + contactLimit > poseRows) throw Error('No room for contact poses')
         this.pose = Array.from({ length: this.size / 12 }, () => new Matrix4())
@@ -192,12 +205,18 @@ export class ContactPoses {
 
     private read(row: number, bone: number, target: Matrix4, blend = 0, next = 0) {
         const n = bone * 12
-        const first = row * this.size + n,
+        // Guard gait rows carry time in their fractional part. Sample the
+        // same instant on both grades, even for the unpitched sole probe.
+        const frame = Math.floor(row)
+        const phase = row - frame
+        const first = frame * this.size + n,
             second = next * this.size + n
         const keepSample = target === this.pose[bone]
         for (let k = 0; k < 12; k++) {
-            const a = DataUtils.fromHalfFloat(this.data[first + k]!)
-            const b = blend ? DataUtils.fromHalfFloat(this.data[second + k]!) : a
+            let a = DataUtils.fromHalfFloat(this.data[first + k]!)
+            if (phase) a += (DataUtils.fromHalfFloat(this.data[first + this.size + k]!) - a) * phase
+            let b = blend ? DataUtils.fromHalfFloat(this.data[second + k]!) : a
+            if (blend && phase) b += (DataUtils.fromHalfFloat(this.data[second + this.size + k]!) - b) * phase
             const value = a + (b - a) * blend
             if (keepSample) this.sample[n + k] = value
             target.elements[(k % 4) * 4 + (k >> 2)] = value
@@ -205,6 +224,7 @@ export class ContactPoses {
     }
 
     private write(weight: number, motion: Motion, cast: boolean, bones: number, drop: number) {
+        this.sourceRows[this.used] = motion.row
         const row = this.start + this.used++
         const start = row * this.size
         let changed = false
@@ -265,21 +285,25 @@ export class ContactPoses {
         const sx = 1 + ((traits & 7) - 3) * 0.015
         const sy = 1 + (((traits >> 3) & 7) - 3) * 0.01
         const span = rig.rider ? 2 : 1
-        const gx = (surface(s.x + span, s.y) - surface(s.x - span, s.y)) / (2 * span)
-        const gz = (surface(s.x, s.y + span) - surface(s.x, s.y - span)) / (2 * span)
+        const east = surface(s.x + span, s.y),
+            west = surface(s.x - span, s.y)
+        const north = surface(s.x, s.y + span),
+            south = surface(s.x, s.y - span)
+        const gx = (east - west) / (2 * span)
+        const gz = (north - south) / (2 * span)
         const grade = Math.hypot(gx, gz)
         if (!Number.isFinite(grade)) return
         const steep = grade > (rig.rider ? 0.005 : 0.01)
         if (!motion.travelling) {
             this.tracks.delete(s)
-            if (!steep) return
         }
         const cached = this.rest[this.used]!
-        const baseHeight = motion.travelling ? 0 : surface(s.x, s.y)
+        const baseHeight = surface(s.x, s.y)
+        if (!Number.isFinite(baseHeight)) return
         if (!motion.travelling && cached.matches(rig, s, seed, motion, weight, gx, gz, baseHeight, surface)) {
             motion.row = this.start + this.used++
             motion.incline = motion.blend = 0
-            return
+            return cached.drop
         }
         let chains = legs.get(rig)
         if (!chains) legs.set(rig, (chains = landmarks(rig)))
@@ -316,6 +340,24 @@ export class ContactPoses {
             track.gait = s.gait
         } else track = undefined
 
+        let probes = 0
+        const probe = (x: number, z: number) => {
+            const h = surface(x, z)
+            if (!motion.travelling) {
+                cached.probes[probes++] = x
+                cached.probes[probes++] = z
+                cached.probes[probes++] = h
+            }
+            return Number.isFinite(h) ? h : baseHeight
+        }
+        // Invalidate even when the replacement turns out to be flat.
+        cached.rig = undefined
+        const groundAt = (p: Vector3) => {
+            const dx = c * p.x * sx + sn * p.z,
+                dz = c * p.z - sn * p.x * sx
+            const rise = (probe(s.x + dx * METER, s.y + dz * METER) - baseHeight) / METER
+            return clamp(rise, Math.min(rig.rider ? 0.78 : 0.43, stepLimit + maxGrade * Math.hypot(dx, dz))) / sy
+        }
         // Sample only the soles first. Most straight, level steps need no
         // matrix solve or upload, but must still remember the landing.
         let corrected = steep
@@ -327,17 +369,15 @@ export class ContactPoses {
             this.read(motion.row, bone + 2, leg.flat, flatGuard ? 0 : motion.blend, motion.incline)
             leg.source.copy(foot).setY(0).applyMatrix4(leg.flat)
             leg.sole.copy(leg.source)
-            leg.turn = track ? stabilize(track.feet[i]!, leg.sole, s, c, sn, sx, rig.rider ? 0.24 : 0.14) : 0
-            corrected ||= Math.abs(leg.turn) > 0.001 || leg.sole.distanceToSquared(leg.source) > 0.000001
+            leg.turn = track ? stabilize(track.feet[i]!, leg.sole, s, c, sn, sx, rig.rider ? 0.39 : 0.23) : 0
+            leg.rise = groundAt(leg.sole)
+            corrected ||=
+                Math.abs(leg.rise) > 0.001 || Math.abs(leg.turn) > 0.001 || leg.sole.distanceToSquared(leg.source) > 0.000001
         }
         if (!corrected) return
-        const height = motion.travelling ? surface(s.x, s.y) : baseHeight
-        if (!Number.isFinite(height)) return
         const factor = steep ? Math.min(1, maxGrade / grade) / sy : 0
         const normal = this.normal.set((sn * gz - c * gx) * sx * factor, 1, -(sn * gx + c * gz) * factor).normalize()
         const tilt = this.tilt.makeRotationFromQuaternion(this.orientation.setFromUnitVectors(up, normal))
-        // Slots follow submission order. Any write must invalidate the previous occupant.
-        cached.rig = undefined
         if (!motion.travelling) {
             cached.x = s.x
             cached.z = s.y
@@ -349,12 +389,11 @@ export class ContactPoses {
             cached.weight = weight
             cached.gx = gx
             cached.gz = gz
-            cached.height = height
-            cached.count = 0
+            cached.height = baseHeight
         }
         // The Blender guard has its own layout. Only procedural foot rigs
         // end before the arrow or mount section of the atlas.
-        const bones = rig.id === -1 || rig.rider ? this.pose.length : rig.bow ? B.mount : B.arrow
+        const bones = rig.id === -1 || rig.rider ? this.pose.length : rig.bow ? B.mount : rig.pack ? B.parcel + 1 : B.arrow
         for (let i = 0; i < bones; i++) this.read(motion.row, i, this.pose[i]!, motion.blend, motion.incline)
         // The saddle and rider follow the mount about its chest, not the floor.
         if (rig.rider && steep) {
@@ -365,27 +404,43 @@ export class ContactPoses {
                 .multiply(this.offset.makeTranslation(0, -pivot, 0))
             for (const m of this.pose) m.premultiply(rotation)
         }
-        const groundAt = (p: Vector3) => {
-            const dx = c * p.x * sx + sn * p.z,
-                dz = c * p.z - sn * p.x * sx
-            const x = s.x + dx * METER,
-                z = s.y + dz * METER
-            const ground = surface(x, z)
-            if (!motion.travelling) {
-                cached.probes[cached.count++] = x
-                cached.probes[cached.count++] = z
-                cached.probes[cached.count++] = ground
-            }
-            const rise = (ground - height) / METER
-            return Number.isFinite(rise) ? clamp(rise, maxGrade * Math.hypot(dx, dz)) / sy : 0
+        // Above the baked 10° grade, make room for the trailing leg for
+        // the whole stride. Only use the slope common to both sides of
+        // the centre probe so a single stair edge doesn't trigger a squat.
+        let crouch = 0
+        if (flatGuard && grade > guardGrade) {
+            const forward = Math.abs(sn * gx + c * gz)
+            const uneven =
+                (Math.abs(sn * (east + west - 2 * baseHeight)) + Math.abs(c * (north + south - 2 * baseHeight))) / 2
+            crouch = Math.min(0.18, Math.max(0, forward - uneven - guardGrade) * 0.5)
         }
-        let drop = 0
+        let drop = crouch
         for (let i = 0; i < chains.length; i++) {
             const { bone, hip, knee, foot } = chains[i]!
             const { sole, source, turn, flat, boot, root, goal } = this.feet[i]!
-            sole.y += groundAt(sole)
+            const rise = this.feet[i]!.rise
+            const dx = c * sole.x * sx + sn * sole.z,
+                dz = c * sole.z - sn * sole.x * sx
+            // If the centre plane does not predict the support height, fit
+            // the boot to its own tread instead of tilting it across a ledge.
+            let support = tilt
+            if (Math.abs(rise * sy - gx * dx - gz * dz) > 0.009) {
+                const x = s.x + dx * METER,
+                    z = s.y + dz * METER
+                const h = baseHeight + rise * sy * METER
+                const r = 0.08 * METER
+                const xSlope = tread((probe(x + r, z) - h) / r, (h - probe(x - r, z)) / r)
+                const zSlope = tread((probe(x, z + r) - h) / r, (h - probe(x, z - r)) / r)
+                const scale = Math.min(1, maxGrade / Math.hypot(xSlope, zSlope)) / sy
+                normal.set((sn * zSlope - c * xSlope) * sx * scale, 1, -(sn * xSlope + c * zSlope) * scale).normalize()
+                support = this.local.makeRotationFromQuaternion(this.orientation.setFromUnitVectors(up, normal))
+            }
+            // Shorten the uphill swing as the knee approaches the chest.
+            // Leave the planted sole and the downhill reach unchanged.
+            if (crouch && sole.y > 0.002) sole.y *= 1 - 2.4 * crouch * Math.min(1, Math.max(0, (rise + 0.09) / 0.18))
+            sole.y += rise
             boot.makeTranslation(sole.x, sole.y, sole.z)
-                .multiply(tilt)
+                .multiply(support)
                 .multiply(this.rotation.makeRotationY(turn))
                 .multiply(this.offset.makeTranslation(-source.x, -source.y, -source.z))
                 .multiply(flat)
@@ -399,7 +454,7 @@ export class ContactPoses {
             const horizontal = (root.x - goal.x) ** 2 + (root.z - goal.z) ** 2
             drop = Math.max(drop, root.y - goal.y - Math.sqrt(Math.max(0, reach * reach - horizontal)))
         }
-        drop = Math.min(drop, 0.1)
+        drop = Math.min(drop, 0.18)
         for (let i = 0; i < bones; i++) this.pose[i]!.elements[13] -= drop
         for (let i = 0; i < chains.length; i++) {
             const { bone, hip, knee, foot } = chains[i]!
@@ -424,7 +479,7 @@ export class ContactPoses {
             const tip = this.point.copy(staff.tip).applyMatrix4(grip)
             const lift = groundAt(tip) + 0.018 - tip.y
             if (lift > 0) {
-                grip.elements[13] += Math.min(lift, 0.26)
+                grip.elements[13] += Math.min(lift, 0.38)
                 const { shoulder, elbow, hand } = staff
                 const root = this.armRoot.copy(shoulder).applyMatrix4(this.pose[B.right]!)
                 const goal = this.armGoal.copy(hand).applyMatrix4(grip)
@@ -434,7 +489,12 @@ export class ContactPoses {
                 segment(elbow, hand, mid, goal, this.pose[B.right + 1]!)
             }
         }
-        if (!motion.travelling) cached.rig = rig
+        if (!motion.travelling) {
+            cached.count = probes
+            cached.rig = rig
+            cached.drop = weight * drop * sy * METER
+        }
         this.write(weight, motion, cast, bones, drop)
+        return weight * drop * sy * METER
     }
 }

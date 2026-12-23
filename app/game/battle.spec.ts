@@ -396,6 +396,23 @@ describe('槍兵', () => {
         expect(members.filter(s => s.state === 'hold').length).toBeGreaterThan(members.length * .8)
     }, 120000)
 
+    it('敵に密着した攻撃は、敵が離れても振り抜くまで小さく保つ', () => {
+        const battle = makeBattle('123456')
+        run(battle, .1)
+        const squad = battle.squads.find(q => q.owner === 'player' && q.type === 'pikeman')!
+        const pike = battle.byId.get(squad.leaderId)!
+        const enemy = battle.soldiers.find(s => s.owner === 'cpu' && s.type === 'infantry')!
+        Object.assign(enemy, { x: pike.x + 4, y: pike.y })
+        Object.assign(pike, { targetId: enemy.id, thinkTimer: 1, attackTimer: 0 })
+        updateBattle(battle, 1 / 30)
+        expect(pike.swing).toBe(.45)
+        expect(pike.crowding).toBeGreaterThanOrEqual(.45)
+        const width = pike.crowding
+        enemy.x += 20
+        updateBattle(battle, 1 / 30)
+        expect(pike.crowding).toBe(width)
+    })
+
     it('敵は槍兵の間合いへ踏み込めず、味方は槍兵の隊列をすり抜けられる', () => {
         const battle = makeBattle('123456')
         orderArmy(battle, 'cpu', 'hold')
@@ -473,7 +490,14 @@ describe('矢と補給', () => {
         run(battle, .1)
         orderHold(battle, enemy.id)
         const before = new Map(battle.members.get(archers.id)!.map(s => [s.id, s.arrows]))
-        run(battle, 8)
+        let launch: typeof battle.arrows[number] | undefined
+        for (let t = 0; t < 8; t += 1 / 30) {
+            updateBattle(battle, 1 / 30)
+            launch ??= battle.arrows.find(a => a.release && before.has(a.release.id))
+        }
+        expect(launch?.release?.aim).toBeGreaterThan(0)
+        expect(launch?.fromZ).toBe(5.2)
+        expect(launch?.fromX).toBeCloseTo(launch!.release!.x + Math.sin(launch!.release!.heading) * 1.6)
         const members = battle.members.get(archers.id)!
         const shooters = members.filter(s => s.arrows < before.get(s.id)! - 2).length
         expect(shooters).toBeGreaterThan(members.length * .7)
@@ -498,6 +522,10 @@ describe('矢と補給', () => {
                 targetId: soldier.id, constructionId: -1, blocked: false, damage: 10, time: 0, duration: 0,
             })
             updateBattle(battle, 1 / 30)
+            expect(soldier.impact?.front).toBeCloseTo(sign, 4)
+            expect(soldier.impact?.side).toBeCloseTo(0, 4)
+            expect(soldier.impact?.shield).toBe(side === 'front')
+            expect(soldier.impact?.time).toBe(battle.time)
             return 1000 - soldier.hp
         }
         const front = hit('front'), back = hit('back')
@@ -537,6 +565,7 @@ describe('矢と補給', () => {
         expect(archers.order).not.toBe('resupply')
         expect(arrows()).toBeGreaterThan(before + 200)
         // 複数の補給部隊のうち、先に着いた小隊が矢を渡す。
+        expect(battle.soldiers.some(s => s.type === 'supply' && s.task === 'deliver')).toBe(true)
         expect(supplies.some(sq => sq.servingId === archers.id && sq.supplies < sq.maxSupplies)).toBe(true)
     }, 120000)
 
@@ -554,8 +583,15 @@ describe('部隊の体力', () => {
         run(battle, 8)
         expect(squad.stamina).toBeLessThan(start)
         expect(staminaFactor(squad)).toBe(1)
+        const member = battle.members.get(squad.id)![0]!
+        expect(member.tired).toBe(false)
         squad.stamina = 0
         expect(staminaFactor(squad)).toBeCloseTo(STAMINA.minFactor)
+        updateBattle(battle, 1 / 30)
+        expect(member.tired).toBe(true)
+        squad.stamina = STAMINA.max
+        updateBattle(battle, 1 / 30)
+        expect(member.tired).toBe(false)
     }, 60000)
 
     it('体力が尽きかけたら自陣へ戻って回復し、元の指示に戻る', () => {
@@ -705,12 +741,15 @@ describe('工兵の建設物', () => {
         }
         expect(toSpot()).toBeLessThan(radius * 1.5)
         // 着いたら隊長も作業地点まで進み、建て終える
+        let sawBuild = false
         let closest = toSpot()
         for (let t = 0; t < 120 && !site.complete; t += 1) {
             run(battle, 1)
+            sawBuild ||= battle.soldiers.some(s => s.type === 'engineer' && s.task === 'build')
             closest = Math.min(closest, toSpot())
         }
         expect(site.complete).toBe(true)
+        expect(sawBuild).toBe(true)
         expect(closest).toBeLessThan(5)
     }, 240000)
 
@@ -928,6 +967,7 @@ describe('工兵の建設物', () => {
             run(battle, 10)
             site.maxHp = site.hp = 1e9
             run(battle, 20)
+            if (type === 'engineer') expect(battle.members.get(squad.id)!.some(s => s.task === 'demolish')).toBe(true)
             const lost = 1e9 - site.hp
             const count = squad.count
             for (const s of battle.members.get(squad.id)!) { s.state = 'dead'; s.deathTime = battle.time }

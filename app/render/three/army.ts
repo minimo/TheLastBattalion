@@ -8,6 +8,8 @@ import {
     createMonsterBannerGeometry,
 } from './unitModels'
 import { createTroopRenderer } from './troopRenderer'
+import { launchSocket } from './troopMotion'
+import { releaseArrow } from './archery'
 import type { loadGuard } from './guardModel'
 import { InstanceBuffer } from './instanceBuffer'
 import { createArmyVisibility, type ArmyView } from './armyVisibility'
@@ -161,6 +163,7 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
     }
     // Store indices and final (including wading) heights, not references to soldiers.
     const shadowTail: number[] = []
+    const launches = new WeakMap<Arrow, ReturnType<typeof launchSocket>>()
     const out = new THREE.Matrix4()
     const position = new THREE.Vector3(),
         scale = new THREE.Vector3(),
@@ -336,9 +339,23 @@ export function createArmyRenderer(scene: THREE.Scene, guardLoader?: typeof load
                     arrow.fromY + dy * t,
                 )
                 tangent.set(dx, endZ - startZ + arrow.peak * 4 * (1 - 2 * t), dy).normalize()
+                const shot = t < 0.25 ? arrow.release : undefined
+                if (shot) {
+                    let socket = launches.get(arrow)
+                    if (!socket) {
+                        const rig = rigs[arrow.owner].archer
+                        const ground = heightAt(shot.x, shot.y)
+                        const depth =
+                            wadeAt && ground <= WADE_SURFACE ? wadeAt(shot.x, shot.y) * rig.height * WADE_DEPTH.foot : 0
+                        socket = launchSocket(rig, shot, ground + 0.025 - depth - units.bowDrop(shot.id))
+                        launches.set(arrow, socket)
+                    }
+                    releaseArrow(socket, arrow, t, startZ, from, tangent, scale)
+                }
                 // Matrix4.lookAt orients +Z toward the eye argument.
                 to.copy(from).add(tangent)
                 out.lookAt(to, from, up).setPosition(from)
+                if (shot) out.scale(scale)
                 write(flying, flyingCount, out.elements)
                 // 軌跡は放った直後と着弾直前で短くする。
                 const trail = 9 * Math.min(1, t * 6, (1 - t) * 6 + 0.3)

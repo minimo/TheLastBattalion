@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import * as T from 'three'
-import { B, bones, troops, rigs, type TroopRig } from './troopRig'
+import { B, bones, satchel, troops, rigs, type TroopRig } from './troopRig'
 import { buildTroop } from './troopMesh'
+import { poseOwners } from './troopFall'
 import { strideLength } from './troopGait'
 import { METER } from '../../game/dimensions'
-import { TroopMotion, troopPoses } from './troopMotion'
-import type { Soldier } from '../../types/game'
+import { launchSocket, TroopMotion, troopPoses } from './troopMotion'
+import { releaseArrow } from './archery'
+import type { Arrow, Soldier } from '../../types/game'
 
 const atlas = troopPoses()
 const rows = Float32Array.from(atlas.image.data!, T.DataUtils.fromHalfFloat)
@@ -90,6 +92,8 @@ describe('troop mesh and motion budgets', () => {
                     )
                         color = true
                 }
+                if (r.bow) for (const joint of [B.arrow, B.string, B.string + 1]) expect(used.has(joint)).toBe(true)
+                if (r.pack) expect(used.has(B.parcel)).toBe(true)
                 expect(coat).toBe(r.rider)
                 if (r.pack) {
                     expect(Number.isFinite(staffHeight)).toBe(true)
@@ -163,6 +167,110 @@ describe('troop mesh and motion budgets', () => {
             expect(sample(0.001)).toBeCloseTo(rest, 2)
         }
     })
+    it('keeps the nock, fingers, both strings and projectile together through high and low releases', () => {
+        for (const r of [rigs.player.archer, rigs.cpu.archer]) {
+            const nock = r.arms[1]!.hand.clone().multiplyScalar(r.scale)
+            const tip = nock.clone().add(new T.Vector3(0, 0, 87 * r.scale))
+            for (const aim of [0, 0.3, 0.55, 0.83, 1.08, 1.4, Math.PI / 2]) {
+                const s = soldier(r, { state: 'fight', aim, x: 7, y: 12, heading: 1.2 })
+                movement.sample(r, s, 3)
+                const sample = (joint: number, p = nock) =>
+                    transform(movement.row, joint, p).lerp(transform(movement.incline, joint, p), movement.blend)
+                const tail = sample(B.arrow)
+                for (const joint of [B.right + 2, B.string, B.string + 1])
+                    expect(sample(joint).distanceTo(tail)).toBeLessThan(0.0015)
+                const world = (p: T.Vector3) =>
+                    p
+                        .clone()
+                        .applyAxisAngle(new T.Vector3(0, 1, 0), s.heading)
+                        .multiplyScalar(METER)
+                        .add(new T.Vector3(s.x, 3, s.y))
+                const socket = launchSocket(r, s, 3)
+                const arrow = { fromX: 9, fromY: 15 } as Arrow
+                const position = new T.Vector3(9, 8, 15),
+                    tangent = new T.Vector3(0, 0, 1),
+                    size = new T.Vector3()
+                releaseArrow(socket, arrow, 0, 8, position, tangent, size)
+                expect(
+                    position
+                        .clone()
+                        .addScaledVector(tangent, -2.4 * size.z)
+                        .distanceTo(world(tail)),
+                ).toBeLessThan(1e-5)
+                expect(
+                    position
+                        .clone()
+                        .addScaledVector(tangent, 2.95 * size.z)
+                        .distanceTo(world(sample(B.arrow, tip))),
+                ).toBeLessThan(1e-5)
+                expect(Math.abs(Math.asin(tangent.y) - aim)).toBeLessThan(0.004)
+                const original = position.clone()
+                releaseArrow(socket, arrow, 0.25, 8, position, tangent, size)
+                expect(position).toEqual(original)
+                expect(size.toArray()).toEqual([1, 1, 1])
+                s.arrows = 0
+                s.swing = 0.7
+                movement.sample(r, s, 3.01)
+                expect(sample(B.arrow, tip)).toEqual(sample(B.arrow))
+                expect(sample(B.string).distanceTo(tail)).toBeLessThan(0.0015)
+            }
+        }
+    })
+    it('keeps the parcel in the passing hand and uses different hammer arcs for repair and demolition', () => {
+        for (const army of [rigs.player, rigs.cpu]) {
+            const r = army.supply
+            const bag = satchel().multiplyScalar(r.scale)
+            const grip = r.arms[0]!.hand.clone().multiplyScalar(r.scale)
+            const s = soldier(r, { task: 'deliver', deliveryStart: 10 })
+            for (let i = 3; i <= 10; i++) {
+                movement.sample(r, s, 10 + (i + 0.5) / 10)
+                const parcel = transform(movement.row, B.parcel, bag)
+                const hand = transform(movement.row, B.left + 2, grip)
+                expect(parcel.distanceTo(hand)).toBeCloseTo(8 * r.scale, 2)
+                if (i === 9) expect(parcel.z).toBeGreaterThan(60 * r.scale)
+            }
+            movement.sample(r, s, 11.2)
+            expect(transform(movement.row, B.parcel, bag)).toEqual(transform(movement.row, B.parcel, grip))
+            s.moving = true
+            movement.sample(r, s, 11.3)
+            expect(movement.travelling).toBe(true)
+            const engineer = army.engineer
+            const head = engineer.arms[1]!.hand.clone()
+                .add(new T.Vector3(0, 38, 10.64))
+                .multiplyScalar(engineer.scale)
+            const strike = (task: Soldier['task'], swing: number) => {
+                movement.sample(engineer, soldier(engineer, { task, swing, attackTimer: 0.12 }), 1)
+                return transform(movement.row, B.right + 2, head)
+            }
+            expect(strike('build', 0).distanceTo(strike('demolish', 0))).toBeGreaterThan(0.15)
+            expect(strike('demolish', 0.45).y).toBeLessThan(strike('build', 0.45).y)
+        }
+    })
+    it('shortens crowded swings, varies recovery and keeps contact at the same simulation time', () => {
+        for (const r of troops.filter((r) => r.pike || r.type === 'infantry' || r.type === 'cavalry')) {
+            const hand = r.arms[1]!.hand.clone().multiplyScalar(r.scale)
+            const sample = (crowding: number, offset: number, swing = 0.45) => {
+                movement.sample(r, soldier(r, { swing, crowding }), 1, false, offset)
+                return transform(movement.row, B.right + 2, hand)
+            }
+            expect(sample(1, 0).z).toBeLessThan(sample(0, 0).z - 0.08)
+            expect(sample(1, 0)).toEqual(sample(1, 0.9))
+            // Quantized poses can coincide at individual instants.
+            const recovery = (offset: number) => Array.from({ length: 26 }, (_, i) => sample(1, offset, (26 - i) / 60))
+            expect(recovery(0)).not.toEqual(recovery(0.9))
+        }
+    })
+    it('turns away from the hit side and raises shields only on guarded hits', () => {
+        for (const r of troops) {
+            const sample = (side: number, shield = false) => {
+                movement.sample(r, soldier(r, { impact: { side, time: 2, shield } }), 2.1)
+                return transform(movement.row, B.head, r.neck.clone().multiplyScalar(r.scale))
+            }
+            expect(sample(1).x).toBeLessThan(sample(-1).x)
+            if (r.pike || r.type === 'infantry') expect(sample(1, true)).not.toEqual(sample(1))
+            else expect(sample(1, true)).toEqual(sample(1))
+        }
+    })
     it('preserves phase at gait changes and does not toggle on speed jitter', () => {
         for (const rig of troops) {
             const gait = strideLength(rig.rider, false, rig.scale) * 57.25
@@ -195,7 +303,7 @@ describe('troop mesh and motion budgets', () => {
         expect(length()).toBe(0)
         s.state = 'dead'
         s.deathTime = 1
-        movement.sample(r, s, 2)
+        movement.sample(r, s, 2.5)
         const fall = movement.row
         movement.sample(r, s, 3)
         expect(movement.row).toBe(fall)
@@ -433,9 +541,9 @@ describe('mounted silhouettes and tack', () => {
                 g.dispose()
             })
             it(rig.name + ' keeps both boots in the stirrups while the torso moves', () => {
-                const count = atlas.image.height / troops.length
-                for (let i = 0; i < count; i++) {
-                    const row = rig.id * count + i
+                // Include this rider's keys in the shared fall storage.
+                for (let row = 0; row < atlas.image.height; row++) {
+                    if (poseOwners[row] !== rig.id) continue
                     for (const [side, leg] of rig.legs.entries()) {
                         const ankle = leg.ankle.clone().multiplyScalar(rig.scale)
                         const boot = B.hip + side * 3 + 2

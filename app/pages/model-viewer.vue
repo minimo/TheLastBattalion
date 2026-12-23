@@ -23,13 +23,23 @@ const NAMES: Record<Army, Record<UnitType, string>> = {
   },
 }
 const MOTIONS: { value: ViewerMotion; label: string }[] = [
-  { value: 'idle', label: '待機' },
+  { value: 'idle', label: '待機・警戒' },
+  { value: 'tired', label: '疲労' },
   { value: 'ready', label: '構え' },
   { value: 'walk', label: '歩行' },
   { value: 'run', label: '走行' },
   { value: 'attack', label: '攻撃' },
-  { value: 'hit', label: '被弾' },
-  { value: 'death', label: '戦死' },
+  { value: 'close', label: '密集時の攻撃' },
+  { value: 'build', label: '建設' },
+  { value: 'demolish', label: '解体' },
+  { value: 'deliver', label: '補給' },
+  { value: 'block', label: '盾受け' },
+  { value: 'hitLeft', label: '左から被弾' },
+  { value: 'hit', label: '右から被弾' },
+  { value: 'death', label: '戦死・正面から' },
+  { value: 'deathRear', label: '戦死・背後から' },
+  { value: 'deathLeft', label: '戦死・左から' },
+  { value: 'deathRight', label: '戦死・右から' },
 ]
 const LODS: { value: ViewerLod; label: string }[] = [
   { value: 'auto', label: '自動' },
@@ -51,14 +61,40 @@ const state = reactive({
 const info = reactive({ progress: 0, cycle: 1, level: 0, triangles: 0, phase: '' })
 const error = ref('')
 
-const available = (motion: ViewerMotion, owner = state.owner, type = state.type) =>
-  motion === 'attack' ? canAttack(owner, type) : motion === 'ready' ? canReady(owner, type) : true
+function available(motion: ViewerMotion) {
+  const { owner, type } = state
+  switch (motion) {
+    case 'attack': return canAttack(owner, type)
+    case 'ready': return canReady(owner, type)
+    case 'close': return type === 'pikeman' || type === 'infantry' || type === 'cavalry'
+    case 'block': return type === 'pikeman' || type === 'infantry'
+    case 'build':
+    case 'demolish': return type === 'engineer'
+    case 'deliver': return type === 'supply'
+    default: return true
+  }
+}
+const motions = computed(() => MOTIONS.filter(m => available(m.value)))
 const isArcher = computed(() => state.type === 'archer')
-const keyLabel = computed(() =>
-  state.motion === 'attack' ? (isArcher.value ? '発射で止める' : '命中で止める')
-    : state.motion === 'hit' ? '被弾で止める'
-      : state.motion === 'death' ? '転倒で止める' : '',
-)
+const keyLabel = computed(() => {
+  switch (state.motion) {
+    case 'attack': return isArcher.value ? '発射で止める' : '命中で止める'
+    case 'close': return '命中で止める'
+    case 'build':
+    case 'demolish': return '打撃で止める'
+    case 'deliver': return '受け渡しで止める'
+    case 'block': return '盾受けで止める'
+    case 'hitLeft':
+    case 'hit': return '被弾で止める'
+    case 'idle': return '警戒で止める'
+    case 'tired': return '息を吐いて止める'
+    case 'deathRear':
+    case 'deathLeft':
+    case 'deathRight':
+    case 'death': return '倒れた姿勢で止める'
+    default: return ''
+  }
+})
 
 let viewer: ReturnType<typeof createModelViewer> | undefined
 let raf = 0
@@ -85,6 +121,10 @@ function seek(event: Event) {
 function step(direction: number) {
   state.playing = false
   viewer?.seek(info.progress + direction / 60 / info.cycle)
+}
+function seekFall(fraction: number) {
+  state.playing = false
+  viewer?.seekFall(fraction)
 }
 function seekKey() {
   state.playing = false
@@ -149,10 +189,9 @@ onBeforeUnmount(() => {
         <h2>動作</h2>
         <div class="chips">
           <button
-            v-for="m in MOTIONS"
+            v-for="m in motions"
             :key="m.value"
             :class="{ active: state.motion === m.value }"
-            :disabled="!available(m.value)"
             @click="state.motion = m.value"
           >
             {{ m.label }}
@@ -160,6 +199,15 @@ onBeforeUnmount(() => {
         </div>
       </section>
       <section>
+        <template v-if="state.motion.startsWith('death')">
+          <h2>戦死のコマ確認</h2>
+          <div class="chips">
+            <button @click="seekFall(0.13)">被弾</button>
+            <button @click="seekFall(0.45)">崩れ</button>
+            <button @click="seekFall(0.60)">転倒</button>
+            <button @click="seekFall(0.74)">着地</button>
+          </div>
+        </template>
         <h2>詳細度</h2>
         <div class="chips">
           <button
@@ -180,7 +228,7 @@ onBeforeUnmount(() => {
         </label>
         <p class="hint">IDごとに体格・配色・歩調が変わります。</p>
         <label v-if="isArcher" class="row">弓の仰角
-          <input v-model.number="state.aim" type="range" min="0" max="0.55" step="0.01">
+          <input v-model.number="state.aim" type="range" min="0" max="1.57" step="0.01">
         </label>
       </section>
       <a class="back" href="/">ゲームに戻る</a>

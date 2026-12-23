@@ -37,6 +37,7 @@ const {
 const guard = createGuardCore(),
     atlas = troopPoses()
 const contacts = new Map([guard.poses, atlas].map((tex) => [tex, new ContactPoses(tex)]))
+const difficult = process.argv.includes('--difficult')
 const grade = Math.tan(Math.PI / 18)
 
 function measure(rig, run, mode) {
@@ -45,11 +46,13 @@ function measure(rig, run, mode) {
     const contact = contacts.get(texture)
     const movement = heavy ? new GuardMotion() : new TroopMotion()
     const surface = (x, z) =>
+        mode === 'steep' ? z * Math.tan(28 * Math.PI / 180) :
+        mode === 'steps' ? Math.floor((z / METER + 0.127) / 0.72) * 0.16 * METER :
         mode === 'uphill' ? z * grade : mode === 'downhill' ? -z * grade : mode === 'cross' ? x * grade : 0
     const stride = strideLength(rig.rider, run, rig.scale)
     const count = heavy ? guard.clips[run ? 'Run' : 'Walk'].frames : run ? 24 : 28
-    const turning = mode === 'left' || mode === 'right'
-    const radius = turning ? (mode === 'left' ? -1 : 1) * (rig.rider ? 3 : 2) * METER : Infinity
+    const turning = /left|right/i.test(mode)
+    const radius = turning ? (/left/i.test(mode) ? -1 : 1) * (difficult ? (rig.rider ? 1.35 : 0.72) : (rig.rider ? 3 : 2)) * METER : Infinity
     const s = { id: 1, hp: 100, moving: true, state: 'advance', vx: 0, vy: run ? 18 : 6 }
     const feet = heavy
         ? [-1, 1].map((side, i) => [16 + i * 3, new Vector3(0.16 * side, 0, i ? -0.22 : 0.17)])
@@ -64,8 +67,10 @@ function measure(rig, run, mode) {
             const entry = (j) => DataUtils.fromHalfFloat(data[offset + j])
             return p.x * entry(0) + p.y * entry(1) + p.z * entry(2) + entry(3)
         }
-        const val = (i) =>
-            component(movement.row, i) * (1 - movement.blend) + component(movement.incline, i) * movement.blend
+        const frame = Math.floor(movement.row)
+        const phase = movement.row - frame
+        const sample = (row, i) => phase ? component(row, i) * (1 - phase) + component(row + 1, i) * phase : component(row, i)
+        const val = (i) => sample(frame, i) * (1 - movement.blend) + sample(movement.incline, i) * movement.blend
         const x = val(0),
             z = val(8),
             c = Math.cos(s.heading),
@@ -101,7 +106,7 @@ function measure(rig, run, mode) {
                 intervals++
                 for (const [j, set] of points.entries()) {
                     const q = set[i]
-                    const error = turning ? q.distanceTo(last[j]) : Math.abs(q.y - surface(q.x, q.z))
+                    const error = turning ? q.distanceTo(last[j]) : Math.abs(q.y - surface(q.x * METER, q.z * METER) / METER)
                     max[j] = Math.max(max[j], error * 1000)
                 }
             }
@@ -116,4 +121,4 @@ console.log('rig,gait,scenario,plantedIntervals,originalMaxMm,correctedMaxMm')
 for (const army of Object.values(rigs))
     for (const rig of Object.values(army))
         for (const run of [false, true])
-            for (const mode of ['uphill', 'downhill', 'cross', 'left', 'right']) measure(rig, run, mode)
+            for (const mode of difficult ? ['steep', 'steps', 'tightLeft', 'tightRight'] : ['uphill', 'downhill', 'cross', 'left', 'right']) measure(rig, run, mode)

@@ -13,6 +13,7 @@ const checkUploads = process.env.CHECK_UPLOADS === '1'
 if (checkUploads && !mass) throw new Error('CHECK_UPLOADS requires MASS')
 const mixed = process.env.MIXED === '1'
 const melee = process.env.MELEE === '1'
+const rest = melee && process.env.MELEE_REST === '1'
 const idle = melee && process.env.MELEE_IDLE === '1'
 if (melee && (mixed || process.env.FORMATION === '1')) throw new Error('Use MELEE alone')
 const formation = melee || mixed || process.env.FORMATION === '1'
@@ -112,7 +113,7 @@ try {
         }, {count: mass, massFog})
         await wait(10)
         if (formation) {
-            await page.evaluate(({ mixed, melee }) => {
+            await page.evaluate(({ mixed, melee, crowded }) => {
                 const store = window.__tlbStore, battle = store.battle
                 const base = battle.soldiers.find(s => s.owner === 'player' && s.type === 'infantry')
                 const home = battle.homes.player, x = home.x + home.front * 410, z = home.y + 210
@@ -125,6 +126,8 @@ try {
                         return {
                             ...base, id: 100000 + i, owner: row % 2 ? 'cpu' : 'player', type: types[(col + row) % types.length],
                             x: x + (col - 29.5) * 4.5, y: z + (row - 19.5) * 5.5,
+                            // Alternate free and restricted swings without running the collision solver.
+                            ...(crowded ? { crowding: col % 2 } : {}),
                             state: 'fight', heading: row % 2 ? Math.PI : 0, moving: false, vx: 0, vy: 0, swing: 0,
                         }
                     })
@@ -143,6 +146,7 @@ try {
                     if (melee && !window.runMelee) return
                     battle.time += 1 / 60
                     if (melee) {
+                        if (battle.soldiers[0].state === 'hold') return
                         tick++
                         for (const s of battle.soldiers) s.swing = Math.max(0, 27 - (tick + s.id * 17) % 54) / 60
                     } else for (const s of battle.soldiers) s.gait += .1
@@ -155,7 +159,12 @@ try {
                     if (melee) {
                         tick = 0
                         battle.time = 0
-                        for (const s of battle.soldiers) s.swing = 0
+                        // A resting formation keeps breathing. The existing idle test freezes combat time.
+                        for (const s of battle.soldiers) {
+                            s.swing = 0
+                            s.state = view === 'melee-rest' ? 'hold' : 'fight'
+                            s.tired = view === 'melee-rest' && s.id % 3 === 0
+                        }
                         const [dx, dy, dz] = view === 'melee-close' ? [-12, 22, 42] : [-48, 105, 118]
                         window.__tlbView(x, 14, z, dx, dy, dz)
                         return
@@ -166,10 +175,10 @@ try {
                     const [dy, dz] = view === 'zoom-far' ? (mixed ? [340, 590] : [260, 460]) : view === 'zoom-out' ? [66, 112] : [10, 32]
                     window.__tlbView(x, ground + 3.5, z, -8, dy, dz)
                 }
-            }, { mixed, melee })
+            }, { mixed, melee, crowded: process.env.MELEE_CROWD === '1' })
             await wait(8)
         }
-        const views = melee ? ['melee-wide', 'melee-close', ...(idle ? ['melee-idle'] : [])] : formation ? ['formation', 'zoom-out', 'zoom-far', 'zoom-in'] : mass ? [`mass-${mass}${massFog ? '-fog' : ''}`]
+        const views = melee ? ['melee-wide', 'melee-close', ...(idle ? ['melee-idle'] : []), ...(rest ? ['melee-rest'] : [])] : formation ? ['formation', 'zoom-out', 'zoom-far', 'zoom-in'] : mass ? [`mass-${mass}${massFog ? '-fog' : ''}`]
             : checkpoints ? checkpoints.map(t => `battle-${t}`)
             : forts ? ['overview', 'entrance', 'interior']
             : playing ? ['overview'] : ['overview', 'close']
@@ -325,13 +334,13 @@ try {
                 if (result.army.culledSoldiers < hidden) throw new Error('Hidden enemies entered a draw batch')
             }
             if (formation) {
-                if (melee && (result.fighting !== 2400 || !result.army.shadowSoldiers || !result.army.unitLods[2]))
+                if (melee && (result.fighting !== (view === 'melee-rest' ? 0 : 2400) || !result.army.shadowSoldiers || !result.army.unitLods[2]))
                     throw new Error('Missing melee troops or shadows')
                 if (view === 'zoom-far' && result.army.unitLods[4] !== 70) throw new Error('Missing distant guards')
                 if (result.army.unitLods.reduce((a, b) => a + b, 0) !== result.army.renderedSoldiers) throw new Error('Lost a soldier')
                 if ((guard === '0' || quality === 'low') && (result.army.unitLods[0] || result.army.unitLods[1])) throw new Error('Unexpected guards')
             }
-            if (melee && view !== 'melee-idle' && process.env.CHECK_COVERAGE === '1') {
+            if (melee && view !== 'melee-idle' && view !== 'melee-rest' && process.env.CHECK_COVERAGE === '1') {
                 const { checkMeleeCoverage } = await import('./check-melee-coverage.mjs')
                 const coverage = await checkMeleeCoverage(page)
                 console.error(view, coverage)

@@ -2,7 +2,7 @@ import * as T from 'three'
 import { demonHead } from './demonHead'
 import { mountMesh } from './mountMesh'
 import { humanHead } from './humanHead'
-import { B, point as v, sides, staffTip, type TroopRig } from './troopRig'
+import { B, satchel, point as v, sides, staffTip, type TroopRig } from './troopRig'
 
 // Albedo in sRGB, roughness and metalness. Trim and cloth keep their
 // faction colours even on the smallest silhouette.
@@ -900,19 +900,24 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
             const end = at(s * 70, -23),
                 mid = at(s * 38, -6)
             rod(hand, mid, 2.1, 1.7, 'oak')
-            rod(mid, end, 1.8, 1.05, 'yew')
+            // At icon size taper the tips to pay for the string and shaft.
+            if (tiny) face([at(s * 38, -9), at(s * 38, -3), end], 'yew', true)
+            else rod(mid, end, 1.8, 1.05, 'yew')
             if (field) {
                 rod(at(s * 32, -5), mid, 2.5, 2.2, 'bronze')
                 rod(at(s * 64, -20), end, 1.8, 1.3, 'horn')
             }
             bone = B.string + (s > 0 ? 1 : 0)
-            if (!tiny) rod(end, r.arms[1]!.hand, 0.37, 0.37, 'linen', 3)
+            if (tiny) face([end, r.arms[1]!.hand, r.arms[1]!.hand.clone().add(v(0, 0, 1.5))], 'linen', true)
+            else rod(end, r.arms[1]!.hand, 0.37, 0.37, 'linen', 3)
         }
         bone = B.arrow
-        if (!tiny) {
-            const end = v(-11, 144, 90)
+        const tail = r.arms[1]!.hand
+        if (tiny) face([tail, tail.clone().add(v(0, 1.8, 0)), tail.clone().add(v(0, 0, 87))], 'ivory', true)
+        else {
+            const end = tail.clone().add(v(0, 0, field ? 80 : 87))
             rod(r.arms[1]!.hand, end, 0.71, 0.66, 'ivory', 3)
-            if (field) rod(end, v(-12, 144, 97), 2.1, 0.1, 'light', 4)
+            if (field) rod(end, end.clone().add(v(0, 0, 7)), 2.1, 0.1, 'light', 4)
         }
         bone = B.chest
         rod(v(12, 87, -25), v(28, 147, -17), 7, 10, 'leather')
@@ -934,23 +939,42 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
             ],
             'hide',
             tiny ? 4 : n,
+            !tiny,
         )
         rod(v(-32, 144, -20), v(32, 144, -20), 11, 11, team, tiny ? 3 : n, !tiny)
         if (!tiny) {
             for (const s of sides) {
                 rod(v(s * 13, 77, -44), v(s * 13, 138, -39), 2.2, 2.2, 'boot', 4)
-                rod(v(s * 14, 136, lean - 15), v(s * 14, sy + 5, lean + 10), 3, 3, 'hide', 4)
-                rod(v(s * 14, sy + 5, lean + 10), v(s * 18, 105, lean + 17), 2.7, 2.7, 'hide', 4)
+                rod(v(s * 14, 136, lean - 15), v(s * 14, sy + 5, lean + 10), 3, 3, 'hide', field ? 4 : 3)
+                rod(v(s * 14, sy + 5, lean + 10), v(s * 18, 105, lean + 17), 2.7, 2.7, 'hide', field ? 4 : 3)
                 if (field) {
                     rod(v(s * 15, 144, -20), v(s * 19, 144, -20), 11.8, 11.8, 'boot', n)
                     block(v(s * 13, 109, -44), 3, 3, 2, 'brass')
-                    block(v(s * 25, 97, -27), 6, 11, 10, 'leather')
+                    if (s > 0) block(v(s * 25, 97, -27), 6, 11, 10, 'leather')
                 }
             }
             if (near) {
                 block(v(0, 121, -39), 20, 10, 3, 'leather')
                 for (const s of sides) rod(v(s * 32, 144, -20), v(s * 33, 144, -20), 6, 6, dark, n, true)
             }
+        }
+        bone = B.parcel
+        const bag = satchel()
+        if (field) block(bag, 7, 10, 8, 'leather')
+        else if (!tiny) rod(bag.clone().add(v(0, -10, 0)), bag.clone().add(v(0, 10, 0)), 10, 8, 'leather', 3, true)
+        else {
+            // Four faces from the hidden pack caps keep the parcel at LOD 4.
+            const top = bag.clone().add(v(0, 12, 0))
+            const a = bag.clone().add(v(-12, -9, -6)),
+                b = bag.clone().add(v(12, -9, -6)),
+                c = bag.clone().add(v(0, -9, 12))
+            for (const tri of [
+                [a, b, c],
+                [a, top, b],
+                [b, top, c],
+                [c, top, a],
+            ])
+                face(tri, 'leather')
         }
         bone = B.right + 2
         const hand = r.arms[1]!.hand

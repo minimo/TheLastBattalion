@@ -129,7 +129,7 @@ describe('guard animation atlas', () => {
             for (const joint of [4, 7, 10, 13, 16, 19]) expect(bones.has(joint)).toBe(true)
             expect(bottom).toBeCloseTo(0)
         }
-        expect(Object.keys(asset.clips)).toHaveLength(11)
+        expect(Object.keys(asset.clips)).toHaveLength(15)
         expect(asset.poses.image.width).toBe(60)
         for (const clip of Object.values(asset.clips)) {
             expect(clip.start + clip.frames).toBeLessThan(asset.poses.image.height)
@@ -286,12 +286,79 @@ describe('guard animation atlas', () => {
         // Changing stride length must not swap the planted foot.
         s.vy = 15
         motion.sample(asset.clips, s, 23, flat)
-        const quarterRun = asset.clips.Run.start + Math.round(asset.clips.Run.frames / 4)
+        const quarterRun = asset.clips.Run.start + asset.clips.Run.frames / 4
         expect(motion.row).toBe(quarterRun)
         s.gait += 7.8
         motion.sample(asset.clips, s, 24, flat)
         expect(motion.row).toBe(quarterRun)
         expect(motion.blend).toBe(0)
+        motion.sample(asset.clips, s, 24, (_, z) => (z * slope) / 2)
+        expect(motion.row).toBe(quarterRun)
+        expect(motion.incline).toBe(asset.clips.RunDown.start + 7)
+        expect(motion.blend).toBeCloseTo(0.5)
+        expect(asset.poses.magFilter).toBe(THREE.LinearFilter)
+        expect(asset.poses.minFilter).toBe(THREE.LinearFilter)
+        asset.dispose()
+    })
+    it('keeps the guard stride continuous at fractional frames and across the loop at every distance', () => {
+        const asset = model()
+        const motion = new GuardMotion()
+        for (const [name, stride, speed] of [
+            ['Walk', 4.96, 6],
+            ['Run', 7.8, 15],
+        ] as const) {
+            const { start, frames } = asset.clips[name]
+            const s = soldier(1, { moving: true, vy: speed })
+            for (let tick = 0; tick <= frames * 4; tick++) {
+                s.gait = (stride * tick) / (frames * 4)
+                for (const slope of [true, false]) {
+                    motion.sample(asset.clips, s, s.gait / speed, flat, slope)
+                    expect(motion.row).toBe(start + ((tick / 4) % frames))
+                }
+            }
+        }
+        asset.dispose()
+    })
+    it('keeps the sword grip, feet and contact tick in a crowded formation and distinguishes blocks from hits', () => {
+        const asset = model()
+        const { clips } = asset
+        const motion = new GuardMotion()
+        const s = soldier(1, { state: 'fight', swing: 0.45, crowding: 1 })
+        motion.sample(clips, s, 1, flat, false, 0.9)
+        expect(motion.row).toBe(clips.CloseStrike.start + 12)
+        const data = Float32Array.from(asset.poses.image.data, THREE.DataUtils.fromHalfFloat)
+        const matrix = (row: number, joint: number) => {
+            const start = (row * 20 + joint) * 12
+            return new THREE.Matrix4().fromArray([...data.slice(start, start + 12), 0, 0, 0, 1]).transpose()
+        }
+        const grip = new THREE.Vector3(0.3424, 1.16, 0.2438)
+        const hand = matrix(motion.row, 13)
+        expect(grip.clone().applyMatrix4(hand).z).toBeLessThan(
+            grip.clone().applyMatrix4(matrix(clips.Strike.start + 12, 13)).z - 0.06,
+        )
+        expect(
+            grip
+                .clone()
+                .applyMatrix4(hand)
+                .distanceTo(grip.clone().applyMatrix4(matrix(motion.row, 12))),
+        ).toBeLessThan(0.002)
+        for (const joint of [10, 16, 19]) expect(matrix(motion.row, joint)).toEqual(matrix(clips.Strike.start + 12, joint))
+        s.swing = 0
+        for (let i = 0; i < 96; i++) {
+            motion.sample(clips, s, i / 60, flat)
+            expect(motion.row).toBeGreaterThanOrEqual(clips.Block.start + 5)
+            expect(motion.row).toBeLessThanOrEqual(clips.Block.start + 9)
+        }
+        s.impact = { time: 1, side: 1, shield: true }
+        motion.sample(clips, s, 1.12, flat)
+        expect(motion.row).toBe(clips.Block.start + 20)
+        s.swing = 0
+        s.impact.shield = false
+        motion.sample(clips, s, 1.13, flat)
+        expect(motion.row).toBe(clips.HitRight.start + 8)
+        s.impact.side = -1
+        motion.sample(clips, s, 1.13, flat)
+        expect(motion.row).toBe(clips.Hit.start + 8)
         asset.dispose()
     })
     it('uses the actual damage instant and holds the final fallen pose', () => {

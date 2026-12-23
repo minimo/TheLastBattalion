@@ -5,7 +5,8 @@ import { createArmyRenderer, type ArmyRenderer } from './army'
 import { createArmyVisibility, type ArmyView } from './armyVisibility'
 import { gaitOffset, packPose, poseRows, troopSeed } from './troopVariation'
 import { buildTroop } from './troopMesh'
-import { troops } from './troopRig'
+import { rigs, troops } from './troopRig'
+import { launchSocket } from './troopMotion'
 import { GUARD_LOD } from './guard'
 import { InstanceBuffer } from './instanceBuffer'
 
@@ -516,6 +517,45 @@ describe('army visibility and skeletal streams', () => {
         update(r, [], { view: v })
         expect(r.stats.shadowChanged).toBe(true)
         expect(r.stats.shadowTriangles).toBe(0)
+    })
+    it('starts the last airborne shaft at its owner’s nock and rejoins the unmodified tower trajectory', () => {
+        const r = renderer()
+        for (const owner of ['player', 'cpu'] as const) {
+            const s = soldier(15, { owner, type: 'archer', state: 'fight', heading: 1.3, aim: 0.91, swing: 0.7, arrows: 0 })
+            const arrow: Arrow = {
+                owner,
+                targetId: 1,
+                constructionId: -1,
+                blocked: false,
+                damage: 1,
+                fromX: 1.6,
+                fromY: 0,
+                fromZ: 5.2,
+                toX: 40,
+                toY: 12,
+                peak: 10,
+                duration: 1,
+                time: 0,
+                release: { id: s.id, x: s.x, y: s.y, heading: s.heading, aim: s.aim },
+            }
+            const draw = () => {
+                r.update([s], [arrow], [], () => 3, 1, 1, empty, empty, empty)
+                const flying = activeMeshes(r).find((m) => m.geometry.name === 'arrow:prop')!
+                const matrix = new THREE.Matrix4()
+                flying.getMatrixAt(0, matrix)
+                return matrix
+            }
+            const expected = launchSocket(rigs[owner].archer, s, 3.025)
+            const first = draw()
+            expect(new THREE.Vector3(0, 0, -2.4).applyMatrix4(first).distanceTo(expected.nock)).toBeLessThan(0.00001)
+            expect(new THREE.Vector3(0, 0, 1).transformDirection(first).distanceTo(expected.axis)).toBeLessThan(0.00001)
+            s.heading = -1
+            expect(draw()).toEqual(first)
+            arrow.time = 0.25
+            const joined = draw()
+            delete arrow.release
+            expect(draw()).toEqual(joined)
+        }
     })
     it('refreshes for visible arrows and their removal but ignores hidden arrows', () => {
         const r = renderer()

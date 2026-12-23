@@ -6,7 +6,8 @@ import type { Soldier } from '../../types/game'
 import { ContactPoses, contactLimit } from './troopContact'
 import { GuardMotion } from './guard'
 import { createGuardCore } from './guardModel'
-import { segment, troopPoses, TroopMotion } from './troopMotion'
+import { segment } from './troopJoints'
+import { troopPoses, TroopMotion } from './troopMotion'
 import { B, bones, rigs, staffTip, type TroopRig } from './troopRig'
 import { packPose, poseRows, troopSeed } from './troopVariation'
 
@@ -74,6 +75,50 @@ describe('nearby foot contact', () => {
         } finally {
             atlas.dispose()
         }
+    })
+
+    it('keeps the guard helmet steady through foot plants, swing and wraparound on grades', () => {
+        const core = createGuardCore()
+        const contact = new ContactPoses(core.poses)
+        const { data, width } = core.poses.image
+        // Follow a point on the helmet at approximately 120 Hz, including
+        // interpolated frames that did not need a temporary contact row.
+        function helmet(row: number) {
+            const base = Math.floor(row)
+            const at = (offset: number) => {
+                const read = (r: number) => DataUtils.fromHalfFloat(data![r * width * 4 + 4 * 12 + offset]!)
+                return read(base) + (row - base) * (read(base + 1) - read(base))
+            }
+            return -0.03 * at(4) + 1.65 * at(5) + 0.09 * at(6) + at(7)
+        }
+        for (const [speed, stride] of [
+            [6, 4.96],
+            [15, 7.8],
+        ] as const)
+            for (const degrees of [0, 5, -5, 10, -10, 28, -28]) {
+                const grade = Math.tan((degrees * Math.PI) / 180)
+                const surface = (_: number, z: number) => grade * z
+                const motion = new GuardMotion()
+                const s = soldier(1)
+                s.vy = speed
+                const ticks = Math.round((120 * stride) / speed)
+                let prev = 0,
+                    velocity = 0
+                for (let i = 0; i <= ticks * 2; i++) {
+                    s.y = s.gait = (i * stride) / ticks
+                    const t = s.gait / speed
+                    motion.sample(core.clips, s, t, surface)
+                    contact.begin()
+                    contact.adjust(rigs.player.infantry, s, t, surface, 0, motion, 1, true)
+                    const y = helmet(motion.row) * (1 - motion.blend) + helmet(motion.incline) * motion.blend
+                    const delta = y - prev
+                    if (i > 0) expect(Math.abs(delta)).toBeLessThan(0.012)
+                    if (i > 1) expect(Math.abs(delta - velocity)).toBeLessThan(0.006)
+                    prev = y
+                    velocity = delta
+                }
+            }
+        core.dispose()
     })
 
     it('pins a planted foot through a turn on a compound slope, including scaled soldiers and mounts', () => {
@@ -199,6 +244,28 @@ describe('nearby foot contact', () => {
         } finally {
             army.destroy()
         }
+    })
+    it('finds a step under just one boot even when the centre and all four grade samples are level', () => {
+        const atlas = troopPoses(),
+            solver = new ContactPoses(atlas),
+            motion = new TroopMotion()
+        const s = Object.assign(soldier(1), { moving: false, vy: 0 })
+        const rig = rigs.player.pikeman
+        const sample = (height: number) => {
+            const surface = (x: number, z: number) => (x < -0.5 && z > 0.25 ? height * METER : 0)
+            solver.begin()
+            motion.sample(rig, s, 0)
+            solver.adjust(rig, s, 0, surface, 0, motion, 1, true)
+            return [0, 1].map((i) =>
+                DataUtils.fromHalfFloat(atlas.image.data![motion.row * bones * 12 + (B.hip + i * 3 + 2) * 12 + 7]!),
+            )
+        }
+        expect(sample(0)).toEqual([0, 0])
+        expect(sample(0.16)[0]).toBeCloseTo(0.16, 3)
+        expect(sample(0.16)[1]).toBe(0)
+        expect(sample(0.09)[0]).toBeCloseTo(0.09, 3)
+        expect(sample(0)).toEqual([0, 0])
+        atlas.dispose()
     })
     it('invalidates a resting pose when only the ground under a foot changes or a walker reuses the slot', () => {
         const atlas = troopPoses(),

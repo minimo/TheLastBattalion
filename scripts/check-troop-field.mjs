@@ -89,6 +89,7 @@ async function lineup(quality) {
             const body = window.army.children.find((o) => o.visible && o.geometry.name.startsWith('guard'))
             return body.geometry.getAttribute('guardRoot').getY(0)
         })
+        let originalContact
         for (const view of ['close', 'far', 'return']) {
             await page.evaluate(
                 ({ view, y }) => {
@@ -102,18 +103,33 @@ async function lineup(quality) {
                     window.army.children.some((o) => o.visible && ['guard', 'guard:medium'].includes(o.geometry.name)),
                 )
             await wait(page, 30)
-            const { poses, ...stats } = await page.evaluate(() => {
+            const { poses, corrected, ...stats } = await page.evaluate(() => {
                 const stats = window.__tlbRenderStats()
-                const poses = []
+                const poses = [], corrected = []
                 for (const mesh of window.army.children) {
                     const g = mesh.geometry,
                         a = g.getAttribute('guardPose')
                     if (!mesh.visible || !a) continue
-                    for (let i = 0; i < g.instanceCount; i++)
-                        poses.push([g.name.split(':')[0], g.getAttribute('guardRoot').getW(i), Math.floor(a.getY(i) / 2048), a.getW(i)])
+                    // Terrain corrections occupy temporary texture rows. Compare the
+                    // original gait frame across distances and the full corrected
+                    // bone matrices on returning to the same close-up.
+                    const shader = { uniforms: {}, vertexShader: '', fragmentShader: '' }
+                    mesh.material.onBeforeCompile(shader)
+                    const texture = shader.uniforms.guardBones.value
+                    const sources = texture.userData.contactSources
+                    const first = texture.image.height - sources.length
+                    const stride = texture.image.width * 4
+                    for (let i = 0; i < g.instanceCount; i++) {
+                        const name = g.name.split(':')[0], row = g.getAttribute('guardRoot').getW(i)
+                        if (row >= first) {
+                            corrected.push([name, ...texture.image.data.subarray(row * stride, (row + 1) * stride)])
+                        }
+                        poses.push([name, row < first ? row : sources[row - first], Math.floor(a.getY(i) / 2048), a.getW(i)])
+                    }
                 }
                 return {
                     poses: poses.sort(),
+                    corrected: corrected.sort(),
                     quality: stats.quality,
                     minutes: window.__tlbStore.dayTime,
                     lods: stats.army.unitLods,
@@ -138,13 +154,16 @@ async function lineup(quality) {
                 assert.ok(stats.lods[0] <= 2 && close <= 12)
                 assert.equal(close > 0, quality !== 'low')
             }
+            if (view === 'close') originalContact = corrected
+            if (view === 'return') assert.deepEqual(corrected, originalContact)
+            if (view === 'far') assert.equal(corrected.length, 0)
             reference ??= poses
             assert.deepEqual(poses, reference)
             if (view !== 'return') await shot(page, [quality, time, view].join('-'))
         }
         if (quality === 'standard' && time === 'noon') {
             // Freeze simulation and exercise the real death animation for each rig.
-            const fallen = await page.evaluate(async () => {
+            const { original: fallen, impacts } = await page.evaluate(async () => {
                 const battle = window.__tlbStore.battle
                 const read = async (time) => {
                     battle.time = time
@@ -162,7 +181,13 @@ async function lineup(quality) {
                     s.state = 'dead'
                     s.deathTime = 0
                 }
-                return [await read(0), await read(1.5), await read(6)]
+                const original = [await read(0), await read(1.5), await read(6)]
+                const impacts = []
+                for (const [front, side] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                    for (const s of battle.soldiers) s.impact = { time: 0, front, side, shield: false }
+                    impacts.push([await read(1.5), await read(4.5)])
+                }
+                return { original, impacts }
             })
             for (const group of fallen) assert.equal(group.length, 14)
             for (const [i, first] of fallen[0].entries()) {
@@ -170,11 +195,19 @@ async function lineup(quality) {
                     sink = fallen[2][i]
                 assert.equal(first.name, end.name)
                 assert.equal(end.name, sink.name)
-                assert.equal(end.pose - first.pose, first.name === 'guard' ? 75 : 15)
+                assert.equal(end.pose - first.pose, first.name === 'guard' ? 75 : 83)
                 assert.equal(sink.pose, end.pose)
                 assert.ok(Math.abs(end.y - sink.y - 2.2) < 0.001)
             }
-            log('fall', { models: fallen[0].length })
+            for (const [end, held] of impacts) {
+                assert.equal(end.length, 14)
+                assert.deepEqual(end, held)
+            }
+            for (const [i, first] of fallen[0].entries()) {
+                const variants = new Set(impacts.map(([end]) => end[i].pose))
+                assert.equal(variants.size, 4, first.name)
+            }
+            log('fall', { models: fallen[0].length, directions: impacts.length })
         }
     }
     await page.close()

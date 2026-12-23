@@ -52,6 +52,14 @@ export interface Soldier {
     attackTimer: number
     /** 攻撃モーションの残り時間（秒）。 */
     swing: number
+    /** 描画専用。作業、近接時の振り幅の制限（0〜1）、直近の衝撃。 */
+    task?: 'build' | 'demolish' | 'deliver'
+    /** 部隊の体力が疲労基準を下回ったときの待機姿勢。 */
+    tired?: boolean
+    deliveryStart?: number
+    crowding?: number
+    /** 攻撃元の方向。被弾した兵の右と前を正とする。 */
+    impact?: { time: number; side: number; front?: number; shield: boolean }
     /** 連続して走った時間。騎兵の突撃判定に使う。 */
     runTime: number
     fleeTimer: number
@@ -265,6 +273,8 @@ export interface Arrow {
     owner: Army
     fromX: number
     fromY: number
+    /** 弓を離れた瞬間の姿勢。命中と遮蔽の判定には従来の from 座標を使う。 */
+    release?: Point & { id: number; heading: number; aim: number }
     /** 放つ高さ（地面から）。 */
     fromZ: number
     /** 放物線の頂点の高さ（始点と終点を結ぶ線からの高さ）。 */

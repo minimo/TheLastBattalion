@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import { bakeFalls, fallRows } from './troopFall'
+import { restingPose } from './troopRest'
 import { METER } from '../../game/dimensions'
 import { bodyVariation, colourVariation, poseRows, wearFragment, wearVarying } from './troopVariation'
 import coreData from './assets/guardCore.json'
@@ -8,7 +10,7 @@ interface Clip {
     frames: number
 }
 type Motion = 'Idle' | 'Walk' | 'Run' | 'Strike' | 'Block' | 'Hit' | 'Fall' | 'WalkUp' | 'WalkDown' | 'RunUp' | 'RunDown'
-export type GuardClips = Record<Motion, Clip>
+export type GuardClips = Record<Motion | 'CloseStrike' | 'HitRight' | 'Rest' | 'Falls', Clip>
 
 export interface GuardRange {
     start: number
@@ -21,7 +23,7 @@ interface Header {
     medium: number
     shadow: number
     bones: number
-    clips: GuardClips
+    clips: Record<Motion, Clip>
     ranges: GuardRange[]
 }
 
@@ -55,7 +57,7 @@ function unpack(bytes: ArrayBuffer, core: boolean) {
     return { header, geometry, offset: offset + index.byteLength }
 }
 // Three columns of a mat3x4 store the transposed affine transform. Each vertex
-// uses at most two bones. The second pose is only needed on a slope.
+// uses at most two bones. Read the second pose only while interpolating.
 const skinning = /* glsl */ `
 uniform highp sampler2D guardBones;
 uniform float guardScale;
@@ -67,10 +69,19 @@ mat3 guardTurn() {
     return mat3(c,0.,-s, 0.,1.,0., s,0.,c);
 }
 mat3x4 guardBone(int bone, int row) {
+    #ifdef GUARD_GAIT
+    // The guard's frames are adjacent rows. Interpolate only vertically,
+    // sampling the centre of each matrix column in both colour and depth.
+    vec2 p = (vec2(bone * 3, row) + vec2(0.5, 0.5 + fract(guardRoot.w))) / vec2(textureSize(guardBones, 0));
+    return mat3x4(textureLod(guardBones, p, 0.0),
+                  textureLodOffset(guardBones, p, 0.0, ivec2(1, 0)),
+                  textureLodOffset(guardBones, p, 0.0, ivec2(2, 0)));
+    #else
     ivec2 p = ivec2(bone * 3, row);
     return mat3x4(texelFetch(guardBones, p, 0),
                   texelFetchOffset(guardBones, p, 0, ivec2(1, 0)),
                   texelFetchOffset(guardBones, p, 0, ivec2(2, 0)));
+    #endif
 }
 mat3x4 guardFrame(int row) {
     mat3x4 a = guardBone(int(guardJoints.x), row);
@@ -117,12 +128,15 @@ function applySurface(geometry: THREE.BufferGeometry, core: boolean) {
 export function animate(material: THREE.Material, poses: THREE.DataTexture, rigid = false) {
     if (poses.image.height > poseRows) throw new Error('Pose atlas exceeds packed row capacity')
     const palette = rigid && material instanceof THREE.MeshStandardMaterial
-    material.customProgramCacheKey = () => (palette ? 'guard-palette' : rigid ? 'guard-rigid-depth' : 'guard-skinned')
+    const gait = poses.magFilter === THREE.LinearFilter
+    const key = palette ? 'guard-palette' : rigid ? 'guard-rigid-depth' : 'guard-skinned'
+    material.customProgramCacheKey = () => (gait ? key + '-gait' : key)
     material.onBeforeCompile = (shader) => {
         shader.uniforms.guardBones = { value: poses }
         shader.uniforms.guardScale = { value: METER }
         shader.vertexShader =
             (rigid ? '#define GUARD_RIGID\n' : '') +
+            (gait ? '#define GUARD_GAIT\n' : '') +
             skinning +
             shader.vertexShader
                 .replace('void main() {', `void main() { mat3x4 skinGuard = guardTransform(); ${bodyVariation}`)
@@ -154,6 +168,77 @@ export function animate(material: THREE.Material, poses: THREE.DataTexture, rigi
     }
 }
 
+// Derive variants from the baked Blender clips once, never per instance.
+// Rotate the whole chain around the animated shoulder or spine. Keep the
+// original grip, shield, foot contacts and the timing of the base clip.
+function guardVariants(source: Uint16Array, base: Header['clips'], bones: number) {
+    const stride = bones * 12
+    const CloseStrike = { start: source.length / stride, frames: base.Strike.frames }
+    const HitRight = { start: CloseStrike.start + CloseStrike.frames + 1, frames: base.Hit.frames }
+    const Rest = { start: HitRight.start + HitRight.frames + 1, frames: 11 }
+    const Falls = { start: Rest.start + Rest.frames + 1, frames: fallRows - 1 }
+    const data = new Uint16Array((Falls.start + fallRows) * stride)
+    data.set(source)
+    const matrix = new THREE.Matrix4()
+    const read = (offset: number) => {
+        for (let i = 0; i < 12; i++)
+            matrix.elements[4 * (i % 4) + Math.floor(i / 4)] = THREE.DataUtils.fromHalfFloat(source[offset + i]!)
+        return matrix
+    }
+    function variant(from: Clip, to: Clip, first: number, pivot: THREE.Vector3, peak: number) {
+        for (let frame = 0; frame <= from.frames; frame++) {
+            const a = (from.start + frame) * stride,
+                b = (to.start + frame) * stride
+            data.set(source.subarray(a, a + stride), b)
+            const u = frame <= peak ? frame / peak : (from.frames - frame) / (from.frames - peak)
+            const weight = u * u * (3 - 2 * u)
+            const center = pivot.clone().applyMatrix4(read(a + first * 12))
+            const angles =
+                first === 11
+                    ? new THREE.Euler(0.39 * weight, -0.11 * weight, 0)
+                    : new THREE.Euler(0, -0.38 * weight, 0.24 * weight)
+            const rotation = new THREE.Matrix4().makeRotationFromEuler(angles)
+            rotation.setPosition(center.clone().sub(center.clone().applyMatrix4(rotation)))
+            for (let bone = first; bone <= 13; bone++) {
+                read(a + bone * 12).premultiply(rotation)
+                for (let i = 0; i < 12; i++)
+                    data[b + bone * 12 + i] = THREE.DataUtils.toHalfFloat(matrix.elements[4 * (i % 4) + Math.floor(i / 4)]!)
+            }
+        }
+    }
+    variant(base.Strike, CloseStrike, 11, new THREE.Vector3(0.194, 1.31, -0.035), 12)
+    variant(base.Hit, HitRight, 2, new THREE.Vector3(-0.005, 0.95, 0), 8)
+    // Keep the guard's authored breathing and planted legs. Turn the torso
+    // about the spine, and lead the turn with the helmet at the neck.
+    for (let i = 0; i <= Rest.frames; i++) {
+        const { sway, look, lean, nod } = restingPose(i)
+        const src = (base.Idle.start + Math.round(((i % 4) * base.Idle.frames) / 4)) * stride
+        const dst = (Rest.start + i) * stride
+        data.set(source.subarray(src, src + stride), dst)
+        const pivot = (point: THREE.Vector3, angle: THREE.Euler) => {
+            const turn = new THREE.Matrix4().makeRotationFromEuler(angle)
+            return turn.setPosition(point.clone().sub(point.clone().applyMatrix4(turn)))
+        }
+        const torso = pivot(
+            new THREE.Vector3(-0.005, 0.95, 0).applyMatrix4(read(src + 24)),
+            new THREE.Euler(lean, look * 0.24, -sway * 0.06),
+        )
+        const head = pivot(
+            new THREE.Vector3(-0.032, 1.39, 0.088).applyMatrix4(read(src + 36)),
+            new THREE.Euler(nod, look, 0),
+        )
+        for (let j = 2; j <= 13; j++) {
+            read(src + j * 12)
+            if (j === 3 || j === 4) matrix.premultiply(head)
+            matrix.premultiply(torso)
+            for (let k = 0; k < 12; k++)
+                data[dst + j * 12 + k] = THREE.DataUtils.toHalfFloat(matrix.elements[4 * (k % 4) + Math.floor(k / 4)]!)
+        }
+    }
+    bakeFalls(data, bones, 0, undefined, { Fall: base.Fall, Falls })
+    return { data, clips: { ...base, CloseStrike, HitRight, Rest, Falls } }
+}
+
 export function createGuardCore() {
     const binary = atob(coreData.data)
     const bytes = new ArrayBuffer(binary.length)
@@ -168,7 +253,15 @@ export function createGuardCore() {
     const rows = data.length / (bones * 12)
     if (!Number.isInteger(rows) || Object.values(clips).some((c) => c.start + c.frames >= rows))
         throw new Error('Invalid guard poses')
-    const poses = new THREE.DataTexture(data, bones * 3, rows, THREE.RGBAFormat, THREE.HalfFloatType)
+    const variants = guardVariants(data, clips, bones)
+    const poses = new THREE.DataTexture(
+        variants.data,
+        bones * 3,
+        variants.data.length / (12 * bones),
+        THREE.RGBAFormat,
+        THREE.HalfFloatType,
+    )
+    poses.magFilter = poses.minFilter = THREE.LinearFilter
     poses.needsUpdate = true
     const material = new THREE.MeshStandardMaterial({ vertexColors: true })
     const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking })
@@ -176,7 +269,7 @@ export function createGuardCore() {
     animate(depth, poses)
     return {
         geometry,
-        clips,
+        clips: variants.clips,
         poses,
         ranges,
         material,
