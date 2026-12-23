@@ -10,7 +10,7 @@ export function demonHead(r: TroopRig, level: number, { patch, face, rod }: Mesh
     const crown = hood ? 'wine' : 'iron'
     const near = level <= 1,
         field = level <= 2
-    const p = (x: number, y: number, z: number) => v(x, rise + y, lean + 5 + z)
+    const p = (x: number, y: number, z: number) => v(x * (orc ? 0.98 : 0.96), rise + y, lean + 5 + z)
     const temple = orc ? 15 : 12
     const jaw = orc ? 12 : 7.3
     const lip = orc ? 21 : 17
@@ -88,7 +88,7 @@ export function demonHead(r: TroopRig, level: number, { patch, face, rod }: Mesh
         const chin = row(139, jaw * 0.79, lip - 3, lip - 4.5)
         const lower = row(145, jaw, lip, lip - 1.1)
         const top = row(162, temple - 2, 13.5, 10.8)
-        const cheeks = row(152, temple - 0.5, 17, 14.5)
+        const cheeks = row(152, temple - 0.5, 17, 15.1)
         const mouth = row(147, jaw, lip - 1.3, lip - 2.2)
         const socket = row(155, temple - 0.4, 15, 13.4)
         const brow = row(158, temple - 0.7, 16.9, 14.5)
@@ -96,17 +96,17 @@ export function demonHead(r: TroopRig, level: number, { patch, face, rod }: Mesh
             patch(
                 [
                     chin,
-                    row(142, jaw, lip - 0.3, lip - 2),
+                    row(142, jaw * 0.94, lip - 0.3, lip - 2.4),
                     lower,
                     mouth,
-                    row(149, jaw, lip - 1.4, lip - 3),
+                    row(149, jaw * 0.92, lip - 1.4, lip - 3.6),
                     cheeks,
                     socket,
                     brow,
                     top,
                 ],
                 skin,
-                [0.55, 0.94, 1, 0.58, 0.92, 1, 0.42, 1, 0.63],
+                [0.5, 0.8, 1, 0.44, 0.82, 1, 0.39, 1, 0.53],
             )
         } else if (field) patch([chin, lower, cheeks, socket, brow, top], skin, [0.63, 1, 0.91, 0.45, 1, 0.62])
         else {
@@ -117,7 +117,11 @@ export function demonHead(r: TroopRig, level: number, { patch, face, rod }: Mesh
         if (field) {
             const width = orc ? 4.8 : 2.8
             // Broad nostrils on the orc, a narrow hooked bridge on the goblin.
-            const ridge = (y: number, w: number, tip: number, edge: number) => [p(-w, y, edge), p(0, y, tip), p(w, y, edge)]
+            const ridge = (y: number, w: number, tip: number, edge: number) => [
+                p(-w, y, edge),
+                p(0, y, tip),
+                p(w, y, edge),
+            ]
             patch(
                 [
                     ridge(orc ? 149.5 : 148.7, width - 0.6, orc ? 21.3 : 21.9, lip - 2),
@@ -154,10 +158,18 @@ export function demonHead(r: TroopRig, level: number, { patch, face, rod }: Mesh
                 )
                 if (near) {
                     face(
-                        front([eye(5.1, 154.6, 0.55), eye(6.35, 154.8, 0.55), eye(6.5, 156.2, 0.53), eye(5.1, 156.2, 0.53)]),
+                        front([
+                            eye(5.1, 154.6, 0.55),
+                            eye(6.35, 154.8, 0.55),
+                            eye(6.5, 156.2, 0.53),
+                            eye(5.1, 156.2, 0.53),
+                        ]),
                         'shadow',
                     )
-                    if (orc) face(front([p(s * 1, 150.2, 21.8), p(s * 3.5, 150.2, 19.7), p(s * 2.6, 151.1, 20.7)]), 'boot')
+                    if (!orc)
+                        face(front([p(s * 0.6, 149.35, 21.9), p(s * 2.4, 150, 19.5), p(s * 1.7, 150.63, 21.1)]), 'boot')
+                    if (orc)
+                        face(front([p(s * 1, 150.2, 21.8), p(s * 3.5, 150.2, 19.7), p(s * 2.6, 151.1, 20.7)]), 'boot')
                     const fold = (x: number, y: number, z: number) => [
                         p(s * x, y, z),
                         p(s * x, y + 1.3, z + 0.9),
@@ -166,6 +178,10 @@ export function demonHead(r: TroopRig, level: number, { patch, face, rod }: Mesh
                     const folds = [fold(0.75, 155.6, 17.5), fold(5.5, 156.1, 16.9), fold(10.5, 157.4, 13.2)]
                     patch(s > 0 ? folds : folds.reverse(), skin, [0.49, 1, 0.91])
                     if (level === 0) {
+                        face(
+                            front([eye(5.28, 155.44, 0.63), eye(5.71, 155.39, 0.63), eye(5.42, 155.88, 0.63)]),
+                            'ivory',
+                        )
                         // Recess the corners of the mouth and pick up the lower lid.
                         face(
                             front([
@@ -282,7 +298,7 @@ export function demonHead(r: TroopRig, level: number, { patch, face, rod }: Mesh
         const x = tuskX * s,
             d = orc ? 2.45 : 1.35
         if (near) {
-            const base = p(x * 0.85, 143, lip - 2),
+            const base = p(x * 0.85, 143, lip - 1.5),
                 bend = p(x * 1.1, orc ? 148 : 146, lip + 1.5)
             if (level === 0)
                 taper(

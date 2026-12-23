@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import * as T from 'three'
-import { B, bones, satchel, troops, rigs, type TroopRig } from './troopRig'
+import { B, bones, lanceLength, lanceSlope, satchel, troops, rigs, type TroopRig } from './troopRig'
 import { buildTroop } from './troopMesh'
-import { poseOwners } from './troopFall'
+import { poseOwners, troopStride } from './troopFall'
 import { strideLength } from './troopGait'
 import { METER } from '../../game/dimensions'
 import { launchSocket, TroopMotion, troopPoses } from './troopMotion'
@@ -94,6 +94,8 @@ describe('troop mesh and motion budgets', () => {
                 }
                 if (r.bow) for (const joint of [B.arrow, B.string, B.string + 1]) expect(used.has(joint)).toBe(true)
                 if (r.pack) expect(used.has(B.parcel)).toBe(true)
+                expect(used.has(r.hem)).toBe(true)
+                if (r.pennant !== undefined) expect(used.has(r.pennant)).toBe(level !== 4)
                 expect(coat).toBe(r.rider)
                 if (r.pack) {
                     expect(Number.isFinite(staffHeight)).toBe(true)
@@ -143,6 +145,49 @@ describe('troop mesh and motion budgets', () => {
             g.dispose()
         })
     }
+    it('keeps cloth attached through gait, contact and shared fall rows', () => {
+        for (const r of troops) {
+            const root = new T.Vector3(0, 94 + r.rise, r.pack ? 15 : -20).multiplyScalar(r.scale)
+            const edge = root.clone().add(new T.Vector3(0, -0.32, 0))
+            const distance = lanceLength(r.rider) - 28
+            const pin = new T.Vector3(0, distance * lanceSlope(r.rider), distance)
+                .add(r.arms[1]!.hand)
+                .multiplyScalar(r.scale)
+            let swing = 0
+            for (let row = 0; row < poseOwners.length; row++) {
+                if (poseOwners[row] !== r.id) continue
+                const gap = (joint: number, parent: number, p: T.Vector3) =>
+                    transform(row, joint, p).distanceTo(transform(row, parent, p))
+                expect(gap(r.hem, B.chest, root)).toBeLessThan(0.004)
+                if (r.pennant !== undefined) expect(gap(r.pennant, B.right + 2, pin)).toBeLessThan(0.005)
+                const frame = row - r.id * troopStride
+                if (frame >= 40 && frame < 64) swing = Math.max(swing, gap(r.hem, B.chest, edge))
+            }
+            expect(swing).toBeGreaterThan(0.06)
+        }
+    })
+    it('rocks about the saddle and holds all four feet during a mounted thrust', () => {
+        for (const r of troops.filter((rig) => rig.rider)) {
+            const seat = new T.Vector3(0, 88 + r.rise, 0).multiplyScalar(r.scale)
+            const withers = r.limbs[0]!.hip.clone().multiplyScalar(r.scale)
+            const base = r.id * troopStride
+            const pitch: number[] = []
+            for (let row = base + 12; row < base + 64; row++) {
+                const saddle = transform(row, B.mount, seat)
+                expect(saddle.distanceTo(transform(row, B.chest, seat))).toBeLessThan(0.002)
+                const shoulder = transform(row, B.mount, withers)
+                expect(shoulder.distanceTo(transform(row, B.limb, withers))).toBeLessThan(0.002)
+                pitch.push(shoulder.y - saddle.y)
+            }
+            expect(Math.max(...pitch) - Math.min(...pitch)).toBeGreaterThan(0.04)
+            if (r.type === 'scout') continue
+            for (let row = base + 64; row < base + 80; row++)
+                for (const [i, leg] of r.limbs.entries()) {
+                    const foot = leg.foot.clone().multiplyScalar(r.scale)
+                    expect(transform(row, B.limb + 3 * i + 2, foot).distanceTo(foot)).toBeLessThan(0.001)
+                }
+        }
+    })
     it('winds up before damage and plants the leading foot before contact', () => {
         for (const r of troops.filter(
             (r) => r.pike || r.type === 'infantry' || r.type === 'engineer' || r.type === 'cavalry',
@@ -160,6 +205,10 @@ describe('troop mesh and motion budgets', () => {
             }
             const impact = sample(0.45)
             expect(impact).toBeGreaterThan(rest + 0.15)
+            const recovery = movement.row + 1
+            const grip = transform(recovery, B.right + 2, hand)
+            expect(grip.distanceTo(transform(recovery, B.right + 1, hand))).toBeLessThan(0.002)
+            expect(grip.z).toBeLessThan(impact - 0.015)
             const planted = transform(movement.row, B.hip + 2, new T.Vector3())
             expect(planted.y).toBeCloseTo(0)
             expect(sample(0.315)).toBeLessThan(impact)

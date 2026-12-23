@@ -4,7 +4,7 @@ import { bakeFalls, sampleFall, troopStride, poseOwners } from './troopFall'
 import { restingPose, restRows } from './troopRest'
 import { aimRows, bowFrame, bowPose, bowSocket, type Launch } from './archery'
 import type { Soldier } from '../../types/game'
-import { B, bones, point as v, satchel, troops, type TroopRig } from './troopRig'
+import { B, bones, lanceLength, lanceSlope, point as v, satchel, troops, type TroopRig } from './troopRig'
 import { gaitPhase, strideLength, type GaitState } from './troopGait'
 import { METER } from '../../game/dimensions'
 
@@ -72,6 +72,11 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
     const thrust = r.pike || rider
     const attacking = strike > 0 && strike < 15
     const weight = compact ? 0.58 : 1
+    // The blade stops first. Let the shoulder absorb the load one key
+    // after contact, then recover more slowly for the heavier tools.
+    const mass = smash ? 1.25 : engineer || !thrust ? 1 : rider ? 0.77 : 0.58
+    const check = weight * mass * pulse(strike, contact, contact + 1, thrust ? 9 : 11)
+    const loadSide = rider ? 0 : weight * (2.5 * wind - 3.6 * stroke - 1.7 * follow)
     const hitIndex = f >= frames.leftHit ? f - frames.leftHit : f - frames.hit
     const hit = hitIndex >= 0 && hitIndex < 8 ? pulse(hitIndex, 0, 2, 7) : 0
     const side = f >= frames.leftHit ? -1 : 1
@@ -95,28 +100,39 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
               ? -7 - 4 * Math.cos(2 * phase - 1.8)
               : -3.5 - 3 * Math.cos(2 * phase)
         : -(idle?.lower ?? 0) * (rider ? 0.46 : 1)
+    // The withers and croup rock around the seat. Use the very same
+    // transform on the limb roots and tack, keeping stance targets in world space.
+    const beat = run ? phase : 2 * phase
+    const rock = rider && travel ? (r.wolf ? 0.064 : 0.047) * Math.sin(beat - 0.55) : 0
+    const roll = rider && travel ? (run ? 0.022 : 0.038) * Math.sin(phase) : 0
+    const seat = v(0, 88 + r.rise, 0)
+    const back = rider ? translation(v(0, bob, 0)).multiply(around(seat, rock, 0, roll)) : undefined
+    const absorb = rider && travel ? (run ? 0.055 : 0.027) * Math.cos(beat - 0.35) : 0
     const shift = v(
-        !rider && travel ? -2.7 * Math.sin(phase) : -3 * block - 3 * load + (rider ? 0 : 2.9 * sway),
-        bob - (rider ? 0 : 3 * wind + (working ? 12 : 5) * stroke + 3 * follow + 4 * block + 2 * reach),
-        rider ? 0 : weight * (-4 * wind + 8 * stroke + 2 * follow) - 4 * block + 3 * reach,
+        !rider && travel ? -2.7 * Math.sin(phase) : loadSide - 3 * block - 3 * load + (rider ? 0 : 2.9 * sway),
+        bob - (rider ? 0 : 3 * wind + (working ? 12 : 5) * stroke + 3 * follow + 1.8 * check + 4 * block + 2 * reach),
+        rider ? 0 : weight * (-4 * wind + 8 * stroke + 2 * follow) - 2 * check - 4 * block + 3 * reach,
     )
     const torso = translation(shift).multiply(
         around(
-            v(0, 95 + r.rise, 0),
-            (run ? 0.12 : (idle?.lean ?? 0)) -
+            rider && travel ? seat : v(0, 95 + r.rise, 0),
+            (run ? (rider ? (r.wolf ? 0.24 : 0.18) : 0.12) : (idle?.lean ?? 0)) +
+                absorb +
+                0.23 * rock -
+                0.055 * check -
                 (smash ? 0.18 : 0.09) * wind +
                 (working ? 0.43 : 0.11) * stroke +
                 0.09 * follow -
                 0.27 * hit +
                 0.12 * reach -
                 0.07 * block,
-            -0.095 * wave +
+            (rider ? -0.04 : -0.095) * wave +
                 0.24 * look +
                 weight * ((r.orc ? 0.29 : 0.2) * wind - 0.24 * stroke - (thrust ? 0.08 : 0.32) * follow) +
                 side * 0.23 * hit +
                 0.28 * load -
                 0.16 * reach,
-            side * 0.15 * hit - 0.09 * block - 0.028 * sway + (rider ? 0 : 0.023 * wave),
+            side * 0.15 * hit - 0.09 * block - 0.028 * sway + (rider ? -0.36 * roll : 0.023 * wave + 0.012 * loadSide),
         ),
     )
     // Bend at the waist for high shots. The arms are solved against the
@@ -124,6 +140,16 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
     if (aiming) torso.multiply(around(v(0, 95, 0), -0.18 * pose!.lift * pose!.rotation.elements[9]!, 0.16 * pose!.lift))
     const chest = torso
     write(B.chest, chest)
+    // The belt flap hangs in front of a carrier. On the other rigs the
+    // free edge trails behind the shoulders, out of phase with the stride.
+    const trail = travel
+        ? (run ? 0.22 : 0.085) + 0.044 * Math.sin(beat - 1.2)
+        : 0.02 * breath + 0.13 * follow + 0.075 * hit - 0.04 * wind
+    const drift = travel ? 0.09 * Math.sin(phase - 0.86) : 0.032 * sway + 0.06 * follow
+    write(
+        r.hem,
+        chest.clone().multiply(around(v(0, 94 + r.rise, r.pack ? 15 : -20), r.pack ? -trail : trail, -drift, drift)),
+    )
     write(
         B.head,
         chest
@@ -131,7 +157,11 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             .multiply(
                 around(
                     r.neck,
-                    (idle?.nod ?? 0) - 0.06 * stroke - (aiming ? 0.38 * pose!.rotation.elements[9]! : 0),
+                    (idle?.nod ?? 0) -
+                        0.8 * absorb -
+                        (rider && run ? 0.09 : 0) -
+                        0.06 * stroke -
+                        (aiming ? 0.38 * pose!.rotation.elements[9]! : 0),
                     (aiming ? -0.16 * pose!.lift : look) + 0.07 * wave - 0.12 * wind + 0.19 * stroke + 0.14 * follow,
                 ),
             ),
@@ -179,6 +209,9 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
                 target.x -= 5 * (wind + stroke)
                 pitch *= thrust ? 0.65 : 0.82
             }
+            pitch -= (thrust ? 0.035 : 0.17) * check
+            target.z -= (thrust ? 6 : 3) * check
+            target.y += (thrust ? 1 : 4) * check
             if (r.pack && deliver) target.y += 6 * reach
             // Carry the staff clear of the ground as the torso pitches forward.
             if (r.pack && travel) target.y += run ? 13 : 3
@@ -193,8 +226,15 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             target.z += 12 * stroke - 6 * wind
         }
         if (!bow && travel && !rider) target.z += (i ? 1 : -1) * (r.pack ? 3 : 6) * wave
+        if (rider && travel) {
+            // Follow the bit with a soft elbow. Keep the lance closer to level.
+            const rein = i === 0 || r.type === 'scout'
+            target.y += (rein ? -52 * rock : 0) + 34 * absorb
+            target.z += 17 * absorb
+            pitch -= absorb + (run ? 0.12 : 0)
+        }
         const mid =
-            !bow && (attacking || deliver || block || brace || (idle && r.pack) || (travel && !rider))
+            !bow && (attacking || deliver || block || brace || (idle && r.pack) || travel)
                 ? bend(shoulder, elbow, hand, shoulder, target, elbow.clone().sub(shoulder))
                 : elbow.clone()
         if (pose) {
@@ -208,7 +248,15 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             const goal = i ? pose.hand : pose.grip
             const grip = translation(goal).multiply(pose.rotation).multiply(translation(hand.clone().negate()))
             transform(base + 2, bowSpace.clone().multiply(grip))
-        } else transform(base + 2, move(hand, target).multiply(around(hand, pitch)))
+        } else {
+            const grip = move(hand, target).multiply(around(hand, pitch))
+            transform(base + 2, grip)
+            if (i && r.pennant !== undefined) {
+                const distance = lanceLength(rider) - 28
+                const pin = hand.clone().add(v(0, lanceSlope(rider) * distance, distance))
+                transform(r.pennant, grip.multiply(around(pin, 1.6 * trail, 2.3 * drift)))
+            }
+        }
     }
     if (r.pack && !deliver) write(B.parcel, chest)
     if (pose) {
@@ -225,7 +273,7 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
     }
     const stride = (i: number, hip: P, joint: P, foot: P, bone: number) => {
         const hind = i >= 2
-        const root = rider ? hip.clone().add(v(0, bob, 0)) : point(hip, torso)
+        const root = point(hip, back ?? torso)
         const tip = foot.clone()
         let pitch = 0
         if (travel) {
@@ -242,7 +290,7 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             const lift = Math.sin(Math.PI * swing)
             tip.y += lift * lift * (rider ? (run ? 38 : 24) : run ? 25 : 14)
             pitch = Math.sin(tau * swing) * lift * (run ? 0.47 : 0.24)
-        } else if (attacking && !i) {
+        } else if (attacking && !i && !rider) {
             const forward = smooth(clamp(strike / 4)) - smooth(clamp((strike - 9) / 6))
             tip.z += 12 * weight * forward
             tip.y += 5 * (pulse(strike, 0, 2, 4) + pulse(strike, 9, 12, 15))
@@ -256,8 +304,7 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
         write(bone + 2, move(foot, tip).multiply(around(foot, pitch)))
     }
     if (!rider) legs.forEach(({ hip, knee, ankle }, i) => stride(i, hip, knee, ankle, B.hip + 3 * i))
-    if (rider) {
-        const back = translation(v(0, bob, 0))
+    if (back) {
         // Turn at the waist on a thrust. The seat and feet stay in the saddle.
         for (let i = 0; i < 6; i++) write(B.hip + i, back)
         write(B.mount, back)
@@ -268,14 +315,24 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
                 .multiply(
                     around(
                         v(0, 133, 70),
-                        travel ? 0.08 * Math.cos(phase * 2) : 0.08 * breath + (idle?.lean ?? 0),
+                        travel
+                            ? (r.wolf ? 0.115 : 0.085) * Math.cos(beat - 0.7) - rock * 0.55
+                            : 0.08 * breath + (idle?.lean ?? 0),
                         0.38 * look,
                     ),
                 ),
         )
         write(
             B.tail,
-            back.clone().multiply(around(v(0, 127, -72), 0, travel ? 0.17 * Math.sin(phase) : 0.31 * sway - 0.38 * look)),
+            back
+                .clone()
+                .multiply(
+                    around(
+                        v(0, 127, -72),
+                        travel ? -0.09 * Math.cos(beat - 1.1) : 0,
+                        travel ? 0.21 * Math.sin(phase - 0.8) : 0.31 * sway - 0.38 * look,
+                    ),
+                ),
         )
         r.limbs.forEach(({ hip, joint, foot }, i) => stride(i, hip, joint, foot, B.limb + i * 3))
     }
@@ -355,7 +412,8 @@ export class TroopMotion {
                     : Math.round(contact * (1 - s.attackTimer / windup))
             const close = (s.crowding ?? 0) >= 0.45 && r.type !== 'engineer'
             frame =
-                (s.task === 'demolish' ? frames.second : s.task === 'build' || close ? frames.extra : frames.strike) + index
+                (s.task === 'demolish' ? frames.second : s.task === 'build' || close ? frames.extra : frames.strike) +
+                index
         } else if (speed > 0.04 || s.moving) {
             this.travelling = true
             const phase = gaitPhase(state, s, speed, r.rider, r.scale, offset)

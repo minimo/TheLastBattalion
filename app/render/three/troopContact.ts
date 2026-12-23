@@ -391,9 +391,8 @@ export class ContactPoses {
             cached.gz = gz
             cached.height = baseHeight
         }
-        // The Blender guard has its own layout. Only procedural foot rigs
-        // end before the arrow or mount section of the atlas.
-        const bones = rig.id === -1 || rig.rider ? this.pose.length : rig.bow ? B.mount : rig.pack ? B.parcel + 1 : B.arrow
+        // On foot the last active slot is the hem or the spear pennant.
+        const bones = rig.id === -1 || rig.rider ? this.pose.length : (rig.pennant ?? rig.hem) + 1
         for (let i = 0; i < bones; i++) this.read(motion.row, i, this.pose[i]!, motion.blend, motion.incline)
         // The saddle and rider follow the mount about its chest, not the floor.
         if (rig.rider && steep) {

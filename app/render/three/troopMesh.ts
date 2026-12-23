@@ -2,14 +2,14 @@ import * as T from 'three'
 import { demonHead } from './demonHead'
 import { mountMesh } from './mountMesh'
 import { humanHead } from './humanHead'
-import { B, satchel, point as v, sides, staffTip, type TroopRig } from './troopRig'
+import { B, lanceLength, lanceSlope, satchel, point as v, sides, staffTip, type TroopRig } from './troopRig'
 
 // Albedo in sRGB, roughness and metalness. Trim and cloth keep their
 // faction colours even on the smallest silhouette.
 const finishes = {
-    steel: [0x8293a2, 0.38, 0.62],
+    steel: [0x8293a2, 0.43, 0.68],
     light: [0xc5cdd1, 0.3, 0.67],
-    iron: [0x475463, 0.5, 0.59],
+    iron: [0x475463, 0.55, 0.64],
     mail: [0x373d45, 0.64, 0.42],
     bronze: [0xb48d54, 0.43, 0.6],
     brass: [0xe1bb74, 0.39, 0.56],
@@ -28,7 +28,9 @@ const finishes = {
     rust: [0x734936, 0.53, 0.32],
     olive: [0x777344, 0.75, 0],
     moss: [0x718150, 0.82, 0],
-    skin: [0xad7350, 0.76, 0],
+    skin: [0xad7350, 0.65, 0],
+    lip: [0x8c4b3b, 0.6, 0],
+    stubble: [0x463332, 0.87, 0],
     shadow: [0x13151b, 0.88, 0],
     eye: [0xe19338, 0.42, 0.05],
     horn: [0xdecba2, 0.68, 0],
@@ -68,6 +70,8 @@ const tiles: Record<Finish, number> = {
     olive: 14,
     moss: 14,
     skin: 13,
+    lip: 13,
+    stubble: 11,
     shadow: 12,
     eye: 12,
     horn: 7,
@@ -122,8 +126,15 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         if (textured) {
             const tile = tiles[finish]
             // Rest-space projection keeps grain attached to the moving equipment.
-            const u = 0.5 + 0.44 * Math.sin(0.021 * p.x + 0.013 * p.z),
-                t = 0.5 + 0.44 * Math.sin(0.021 * p.y - 0.009 * p.z)
+            // Keep mail linear to avoid stretching the links at the shoulder.
+            const u =
+                finish === 'mail'
+                    ? 0.5 + 0.46 * T.MathUtils.clamp((p.x + 0.36 * p.z) / 40, -1, 1)
+                    : 0.5 + 0.44 * Math.sin(0.027 * p.x + 0.016 * p.z)
+            const t =
+                finish === 'mail'
+                    ? 0.5 + 0.46 * T.MathUtils.clamp((p.y - rise - 113 - 0.22 * p.z) / 48, -1, 1)
+                    : 0.5 + 0.44 * Math.sin(0.026 * (p.y - rise - 109) - 0.012 * p.z)
             texcoords.push(
                 Math.round((65535 * ((tile % 4) + u)) / 4),
                 Math.round((65535 * (3 - Math.floor(tile / 4) + t)) / 4),
@@ -143,21 +154,41 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         if (bone === B.mount || bone === B.muzzle) ao *= 0.74 + 0.26 * Math.max(0, Math.min(1, (p.y - 86) / 51))
         if (bone >= B.limb) ao *= 1 - 0.35 * Math.max(0, Math.min(1, (p.y - 78) / 31))
         ao *= 0.9 + 0.1 * normal.y
+        // Bake edge polish, buried seams and cloth valleys into existing
+        // channels. The same finish survives when the texture drops out.
+        const leather = finish === 'boot' || finish === 'leather' || finish === 'hide'
+        const armor = finish === 'steel' || finish === 'iron' || finish === 'bronze'
+        const exposed = Math.max(0, normal.y)
+        if (leather) ao *= 0.85 + 0.15 * exposed
+        if (armor) ao *= 0.86 + 0.14 * exposed
+        if (bone === B.chest && p.z < 0 && (finish === team || finish === dark)) ao *= 0.83 + 0.17 * Math.abs(normal.z)
         const c = rgb[finish],
             [, rough, metalness] = finishes[finish]
         colors.push(Math.round(c.r * ao * 65535), Math.round(c.g * ao * 65535), Math.round(c.b * ao * 65535))
         // The enamel and heraldry stay fixed. Vary dyed cloth and animal hair only.
         const cloth = finish === 'red' || finish === 'blue'
         const coat = finish === 'bay' || finish === 'fur' || finish === 'mane' || finish === 'ash'
-        surface.push(Math.round(255 * rough), Math.round(255 * metalness), cloth ? 255 : 0, coat ? 255 : 0)
+        const finishRough = armor
+            ? rough + 0.13 * (0.79 - ao) - 0.09 * exposed
+            : leather
+              ? rough - 0.15 * exposed
+              : rough
+        surface.push(Math.round(255 * finishRough), Math.round(255 * metalness), cloth ? 255 : 0, coat ? 255 : 0)
         return i
     }
-    function face(points: P[], color: Finish, other = false) {
+    // Assign loose vertices by identity so both windings move together.
+    function face(points: P[], color: Finish, other = false, free?: (p: P) => boolean, joint = r.hem) {
         const normal = points[1]!.clone().sub(points[0]!).cross(points[2]!.clone().sub(points[0]!)).normalize()
-        const ids = points.map((p) => vertex(p, normal, color))
+        const ids = points.map((p) => {
+            const id = vertex(p, normal, color)
+            if (free?.(p)) joints[id] = joint
+            return id
+        })
         for (let i = 2; i < ids.length; i++) index.push(ids[0]!, ids[i - 1]!, ids[i]!)
-        if (other) face([...points].reverse(), color)
+        if (other) face([...points].reverse(), color, false, free, joint)
     }
+    const flap = pack ? (p: P) => p.y < 82 : undefined
+    const cloak = (p: P) => p.y < sy - 20
     // Swept sections follow their local axis. Use separate normals on cap seams.
     function sweep(rows: Ring[], color: Finish, count: number, x: P, y: P, z: P, caps = true) {
         let prev: number[] = []
@@ -291,11 +322,11 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         const hem = y + (rider ? 79 : 66)
         const shell: Ring[] = [
             [0, tiny ? hem : y + 94, 0, 21 * w, 16],
-            [0, sy - 11, lean, 25 * w, 18.5],
+            [0, sy - 11, lean, (heavy ? 24.5 : 22.5) * w, heavy ? 18.5 : 17],
             [0, sy + 8, lean + 1, 13, 12],
         ]
-        if (field) shell.splice(1, 0, [0, y + 104, 2, 18.5 * w, 14.5])
-        if (near) shell.splice(2, 0, [0, y + 113, lean - 1, 22 * w, 17.7])
+        if (field) shell.splice(1, 0, [0, y + 104, 2, (heavy ? 18 : 17) * w, 14])
+        if (near) shell.splice(2, 0, [0, y + 113, lean - 1, (heavy ? 21 : 19.5) * w, 16.8])
         if (field) shell.splice(shell.length - 1, 0, [0, sy, lean, 22 * w, 15])
         loft(shell, uniform, n, false)
         if (!tiny) {
@@ -317,8 +348,12 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                     const next = v(s * (2 + 17 * t) * w, hem - 2 + 4 * t + s, 17 - 6 * t * t + (j === 1 ? 2 : 0))
                     const upper = v(s * (0.5 + 15 * t) * w, y + 94, 15.3 - 5 * t * t)
                     const panel = [low.clone(), next, upper, high.clone()]
-                    face(s < 0 ? panel.reverse() : panel, j === 2 ? 'navy' : 'blue')
-                    if (near) strap(low.clone().add(v(0, 1, 0.3)), next.clone().add(v(0, 1, 0.3)), 0.55, 'linen')
+                    face(s < 0 ? panel.reverse() : panel, j === 2 ? 'navy' : 'blue', false, flap)
+                    if (near) {
+                        if (pack) bone = r.hem
+                        strap(low.clone().add(v(0, 1, 0.3)), next.clone().add(v(0, 1, 0.3)), 0.55, 'linen')
+                        bone = B.chest
+                    }
                     low.copy(next)
                     high.copy(upper)
                 }
@@ -381,7 +416,7 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                     strap(edge, seam, 1.1, border)
                     strap(seam, throat, 1.1, border)
                     if (near) {
-                        rod(edge, edge.clone().add(v(0, 0, 2)), 2.35, 2, 'bronze', fine ? 8 : 5, true)
+                        rod(edge, edge.clone().add(v(0, 0, 2)), 2.35, 2, 'bronze', fine ? 6 : 5, true)
                         for (let i = 0; i < 3; i++) {
                             const yy = y + 98 + i * 4
                             strap(
@@ -407,7 +442,13 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                     }
                 }
             }
-        } else face([v(-18 * w, hem, 14), v(18 * w, hem, 14), v(16 * w, y + 96, 16), v(-16 * w, y + 96, 16)], 'blue')
+        } else
+            face(
+                [v(-18 * w, hem, 14), v(18 * w, hem, 14), v(16 * w, y + 96, 16), v(-16 * w, y + 96, 16)],
+                'blue',
+                false,
+                flap,
+            )
         if (pack) return
         const end = y + (rider ? 68 : 47)
         const count = [12, 8, 4, 2, 1][level]!
@@ -421,7 +462,7 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         }
         for (let i = 0; i < count; i++) {
             const strip = (a: number, b: number, c: Finish) =>
-                face([at(i, a), at(i + 1, a), at(i + 1, b), at(i, b)], c, true)
+                face([at(i, a), at(i + 1, a), at(i + 1, b), at(i, b)], c, true, cloak)
             const band = field ? 0.028 : 0
             if (band) strip(0, band, 'ivory')
             strip(band, 1, i % 4 === 1 ? 'navy' : 'blue')
@@ -431,7 +472,7 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         bone = B.chest
         const y = rise,
             hem = y + (rider ? 79 : 65)
-        const girth = orc ? 32 : 21
+        const girth = orc ? (heavy ? 32 : 30) : 20
         // A forward-sloping rib cage tapers into a smaller waist. Carry the
         // neck up inside the head skirt to cover the turn of the neck.
         const chest: Ring[] = [
@@ -439,7 +480,7 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
             [0, sy - 8, lean, girth, orc ? 21 : 16],
             [0, sy + 14, lean + 1, orc ? 16 : 12, 14],
         ]
-        if (field) chest.splice(1, 0, [0, y + 105, lean * 0.46, 19 * w, 15])
+        if (field) chest.splice(1, 0, [0, y + 105, lean * 0.46, 17.8 * w, 14.6])
         if (near) chest.splice(2, 0, [0, sy - 15, lean - 1, girth * 0.89, orc ? 19 : 15])
         if (field) chest.splice(chest.length - 1, 0, [0, sy + 1, lean, girth * 0.9, orc ? 18 : 14])
         loft(chest, uniform, n, false)
@@ -533,7 +574,13 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
             }
         }
         // Offset split hem, with overlapping iron tassets on the heavy troops.
-        if (tiny) face([v(-16 * w, hem, 15), v(16 * w, hem, 15), v(15 * w, y + 93, 16), v(-15 * w, y + 93, 16)], 'red')
+        if (tiny)
+            face(
+                [v(-16 * w, hem, 15), v(16 * w, hem, 15), v(15 * w, y + 93, 16), v(-15 * w, y + 93, 16)],
+                'red',
+                false,
+                flap,
+            )
         else
             for (const s of sides) {
                 const edge = v(18 * s * w, hem + 4, 11)
@@ -541,9 +588,11 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                 const waist = v(s * 1.2, y + 92, 16)
                 const side = v(14 * s * w, y + 92, 12)
                 const panel = [tip, edge, side, waist]
-                face(s > 0 ? panel : panel.reverse(), 'red')
+                face(s > 0 ? panel : panel.reverse(), 'red', false, flap)
                 if (near) {
+                    if (pack) bone = r.hem
                     strap(tip.clone().add(v(0, 1, 0.7)), edge.clone().add(v(0, 1, 0.7)), 0.9, 'rust')
+                    bone = B.chest
                     if (heavy)
                         for (let i = 0; i < 3; i++) {
                             const x = (13 + i) * s * w,
@@ -559,13 +608,18 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         const count = [10, 7, 4, 2, 1][level]!
         const hemPoint = (i: number) => {
             const u = (2 * i) / count - 1
-            return v(u * 27 * w + 3, y + (rider ? 68 : 46) + (i % 2 ? 4 : 0) + 5 * u * u, -29 + (i % 2 ? 3 : -1) + 4 * u * u)
+            return v(
+                u * 27 * w + 3,
+                y + (rider ? 68 : 46) + (i % 2 ? 4 : 0) + 5 * u * u,
+                -29 + (i % 2 ? 3 : -1) + 4 * u * u,
+            )
         }
         const shoulder = (i: number) => v(((2 * i) / count - 1) * 21 * w, sy + 4, lean - 12)
         for (let i = 0; i < count; i++) {
             const a = hemPoint(i),
                 b = hemPoint(i + 1)
-            face([a, b, shoulder(i + 1), shoulder(i)], i % 3 === 1 ? 'wine' : 'red', true)
+            face([a, b, shoulder(i + 1), shoulder(i)], i % 3 === 1 ? 'wine' : 'red', true, cloak)
+            bone = r.hem
             if (near)
                 face(
                     [
@@ -579,6 +633,7 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                     'rust',
                     true,
                 )
+            bone = B.chest
         }
     }
     // Landmarks and joints are shared. Change cross sections in rest space,
@@ -588,7 +643,7 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         r.legs.forEach(({ hip, knee, ankle }, i) => {
             bone = B.hip + i * 3
             const thigh = heavy ? metal : 'padded'
-            rod(hip, knee.clone().lerp(hip, -0.1), 11 * buildWidth, 7.2 * buildWidth, thigh)
+            rod(hip, knee.clone().lerp(hip, -0.1), 11.6 * buildWidth, 6.9 * buildWidth, thigh)
             if (near) {
                 const { x, y, z } = knee
                 const plate: Ring[] = [
@@ -626,8 +681,8 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                 return [p.x, p.y, p.z + offset, a * buildWidth, d]
             }
             if (field) {
-                const calf = [section(1.08, 5.8, 6.5), section(0.35, 7.9, 9.1, -1.3), section(-0.1, 7.1, 7.6)]
-                if (near) calf.splice(1, 0, section(0.82, 5.3, 6.1), section(0.53, 7, 8, -1))
+                const calf = [section(1.08, 5.8, 6.5), section(0.32, 7.6, 9.5, -1.9), section(-0.1, 7.1, 7.6)]
+                if (near) calf.splice(1, 0, section(0.82, 4.9, 5.7), section(0.57, 6.25, 7.4, -1.7))
                 loft(calf, boot, limb, false)
                 loft([section(0.27, 8.2, 9.1, -1), section(0.18, 8.3, 9, -0.8)], heavy ? trim : 'boot', limb, false)
                 if (near) {
@@ -680,22 +735,28 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         r.arms.forEach(({ shoulder, elbow, hand }, i) => {
             const s = i ? 1 : -1
             bone = B.left + i * 3
-            rod(shoulder, elbow.clone().lerp(shoulder, -0.18), 10.2 * buildWidth, 7.2 * buildWidth, heavy ? 'mail' : team)
+            rod(
+                shoulder.clone().lerp(elbow, tiny ? 0 : 0.15),
+                elbow.clone().lerp(shoulder, -0.18),
+                (heavy ? 9.2 : 8.3) * buildWidth,
+                6.6 * buildWidth,
+                heavy ? 'mail' : team,
+            )
             if (!tiny) {
                 const { x, y, z } = shoulder
-                const width = (heavy ? 13.5 : 11.5) * buildWidth
+                const width = (heavy ? 12.7 : 10.4) * buildWidth
                 const pad: Ring[] = [
-                    [x + s * 3, y - 11, z, width, 13.5],
-                    [x + s * 2, y, z, width, 13],
-                    [x - s * 1.5, y + 7, z, 6.5, 7],
+                    [x + s * 3, y - 11, z, width, heavy ? 13 : 11.5],
+                    [x + s * 1.7, y - 2, z, width, heavy ? 13 : 11],
+                    [x - s * 2.8, y + 7, z, 5.8, 6.2],
                 ]
-                if (near) pad.splice(2, 0, [x + s, y + 4, z, width - 2, 11])
+                if (near) pad.splice(2, 0, [x - s * 0.6, y + 4, z, width - 2.1, 9.8])
                 loft(pad, heavy ? metal : dark, limb)
                 if (field)
                     loft(
                         [
-                            [x + s * 3, y - 11.5, z, width + 0.6, 14],
-                            [x + s * 3, y - 9, z, width + 0.4, 13.9],
+                            [x + s * 3, y - 11.5, z, width + 0.6, heavy ? 13.6 : 12],
+                            [x + s * 3, y - 9, z, width + 0.4, heavy ? 13.5 : 11.9],
                         ],
                         heavy ? trim : 'leather',
                         limb,
@@ -733,24 +794,25 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                     rod(
                         shoulder.clone().lerp(elbow, 0.4),
                         shoulder.clone().lerp(elbow, 0.55),
-                        10 * buildWidth,
-                        10.7 * buildWidth,
+                        9.1 * buildWidth,
+                        8.8 * buildWidth,
                         heavy ? 'iron' : 'leather',
                     )
                     const k = elbow
                     loft(
                         [
                             [k.x, k.y - 7, k.z, 5, 5],
-                            [k.x + s, k.y, k.z, 8, 8.4],
+                            [k.x + s, k.y, k.z - 0.7, 7.7 * buildWidth, 8],
                             [k.x, k.y + 6, k.z, 6.6, 7],
                         ],
                         heavy ? 'iron' : dark,
                         limb,
+                        false,
                     )
                     if (fine)
                         rod(
-                            v(x + s * (width + 1), y - 5, z),
-                            v(x + s * (width + 3.1), y - 5, z),
+                            v(x + s * (width + 0.2), y - 5, z),
+                            v(x + s * (width + 2.55), y - 5, z),
                             1.35,
                             1.1,
                             'brass',
@@ -764,36 +826,64 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
             const cuff = heavy ? 'iron' : 'leather'
             if (field) {
                 rod(at(-0.11), at(0.37), 6.7 * buildWidth, 7.6 * buildWidth, human ? (heavy ? 'mail' : team) : skin)
-                rod(at(0.25), at(0.95), 8.3 * buildWidth, 4.7 * buildWidth, cuff)
-                rod(at(0.74), at(0.84), 6.2 * buildWidth, 6 * buildWidth, heavy ? trim : 'boot')
-                if (near) rod(at(0.26), at(0.34), 8.4 * buildWidth, 8.2 * buildWidth, heavy ? metal : 'boot')
+                rod(at(0.25), at(0.95), 7.95 * buildWidth, 4.15 * buildWidth, cuff)
+                rod(at(0.74), at(0.84), 5.8 * buildWidth, 5.3 * buildWidth, heavy ? trim : 'boot')
+                if (near) rod(at(0.26), at(0.34), 8.2 * buildWidth, 7.85 * buildWidth, heavy ? metal : 'boot')
             } else rod(at(-0.12), at(1.07), 7.8 * buildWidth, 5.4 * buildWidth, cuff)
             bone++
             if (tiny) return
             const { x, y, z } = hand
             const alongShaft = i === 1 && (pike || r.type === 'cavalry')
             const palm: Ring[] = [
-                [x, y - 6, z, 4.4, 5],
-                [x, y - 2, z, 6.4, 6.3],
-                [x, y + 5.8, z, 5, 5.6],
+                [x, y - 5.5, z - 0.7, 3.9, 4.4],
+                [x, y - 1, z - 0.8, 5.65, 5.6],
+                [x, y + 5.2, z - 0.5, 4.8, 4.8],
             ]
             if (!near) {
-                palm[0] = [x, y - 6, z, 5.8, 6.1]
+                palm[0] = [x, y - 5.5, z, 5.3, 5.6]
                 palm.splice(1, 1)
             }
             if (!human) for (const row of palm) row[3] *= buildWidth
             loft(palm, human ? 'boot' : skin, limb)
             if (near) {
                 const finger = human ? (heavy ? 'iron' : 'leather') : skin
-                const local = (a: number, b: number, d: number) =>
-                    alongShaft ? v(x + s * a * buildWidth, y + d, z + b) : v(x + s * a * buildWidth, y + b, z + d)
+                // Rotate the closing fist into the plane of its grip. On a
+                // lance the index finger leads along the inclined shaft.
+                const slope = alongShaft
+                    ? lanceSlope(rider)
+                    : i && (r.type === 'infantry' || r.type === 'engineer')
+                      ? 0.28
+                      : 0
+                const local = (a: number, h: number, d: number) =>
+                    alongShaft
+                        ? v(x + s * a * buildWidth, y + d + slope * h, z + h - slope * d)
+                        : v(x + s * a * buildWidth, y + h - slope * d, z + d + slope * h)
+                // Continuous partial rings: the palm closes the inner side.
+                // Stagger the proximal knuckles and taper towards the pinky.
                 for (let j = 0; j < 4; j++) {
-                    const h = j * 2.5 - 4
-                    const mid = local(1, h, 6.1)
-                    rod(local(5.2, h, 2.6), mid.clone().lerp(local(5.2, h, 2.6), -0.19), 1.45, 1.5, finger, fine ? 5 : 4)
-                    rod(mid.clone().lerp(local(-3.8, h, 4.2), -0.12), local(-3.8, h, 4.2), 1.5, 1.25, finger, fine ? 5 : 4)
+                    const h = j * 2.28 - 3.45
+                    const size = [0.83, 0.96, 1, 0.94][j]!
+                    const curl = j === 0 ? 0.82 : 1
+                    const joint = (a: number, d: number, offset: number, dx: number, dz: number, radius: number) =>
+                        (fine ? [-1.68, -0.55, 0.55, 1.68] : [-1.6, 0, 1.6]).map((angle) => {
+                            const depth = radius * size * Math.cos(angle)
+                            return local(
+                                a + dx * depth,
+                                h + offset + radius * size * Math.sin(angle),
+                                (d + dz * depth) * curl,
+                            )
+                        })
+                    const rows = [
+                        joint(4.1, 0.8, 0.38, 1, 0, 1.52),
+                        joint(3.75, 4.4, 0.14, 0.67, 0.78, 1.41),
+                        joint(-0.45, 5.45, -0.12, -0.2, 1, 1.31),
+                        joint(-3.6 * curl, 3.1, -0.31, -0.85, 0.4, 1.1),
+                    ]
+                    if (s > 0 === alongShaft) for (const row of rows) row.reverse()
+                    patch(rows, finger, [0.68, 1, 0.91, 0.66])
                 }
-                rod(local(-4, 4.6, 0), local(-4.5, 1, 5), 2.3, 1.6, finger, fine ? 5 : 4, true)
+                rod(local(-3, 3.5, -1), local(-4.65, 2.3, 3.5), 2.3, 1.85, finger, fine ? 5 : 4)
+                rod(local(-4.65, 2.6, 3), local(-2.55, 0.15, 5.45), 1.9, 1.38, finger, fine ? 5 : 4, true)
             }
         })
     }
@@ -855,9 +945,9 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
         for (const s of sides) face([pt(0, 16 * s, 7), pt(0, 23 * s, 7), v(center.x, 82, 58)], 'horn', true)
     }
     function shaft(hand: P) {
-        const pitch = rider ? 0.1 : 0.23
+        const pitch = lanceSlope(rider)
         const at = (t: number, x = 0, y = 0) => hand.clone().add(v(x, pitch * t + y, t))
-        const len = rider ? 212 : 192
+        const len = lanceLength(rider)
         rod(at(-81), at(len), 2.35, 1.65, 'oak', tiny ? 3 : limb)
         const tip = at(len + 30)
         if (!tiny) rod(at(len - 7), at(len + 6), 3.2, 2.2, 'iron')
@@ -866,7 +956,10 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
             face([at(len), edge, tip], s < 0 ? 'light' : 'steel', true)
             if (near) face([at(len, 0, 2), edge, tip], s < 0 ? 'steel' : 'light', true)
         }
-        if (!tiny) face([at(len - 11), at(len - 28), at(len - 54, 0, -23)], team, true)
+        if (!tiny) {
+            const loose = at(len - 54, 0, -23)
+            face([at(len - 11), at(len - 28), loose], team, true, (p) => p === loose, r.pennant)
+        }
         if (field) {
             rod(at(-19), at(21), 2.8, 2.8, 'boot')
             rod(at(-84), at(-73), 2, 2.8, 'iron')

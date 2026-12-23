@@ -9,6 +9,9 @@ export const point = (x: number, y: number, z: number) => new T.Vector3(x, y, z)
 export const staffTip = (hand: T.Vector3) => point(hand.x, 7, hand.z + 14)
 // Pack carriers use the archer's otherwise unused projectile joint for a satchel.
 export const satchel = () => point(-30, 99, -12)
+// Shared by the shaft, grip and the pin at the trailing corner of the flag.
+export const lanceLength = (mounted: boolean) => (mounted ? 212 : 192)
+export const lanceSlope = (mounted: boolean) => (mounted ? 0.1 : 0.23)
 export const B = {
     chest: 0,
     head: 1,
@@ -49,7 +52,8 @@ function skeleton(owner: Army, type: UnitType, id: number) {
         const shoulder = point(s * 21 * wide, shoulderY, lean + (left ? 5 : -5))
         let hand = point(s * 28 * wide, 113 + rise, 36)
         if (bow) hand = left ? point(-7, 144, 68) : point(-7, 148, 10)
-        else if (rider) hand = left ? point(-12, 175, 43) : type === 'scout' ? point(13, 175, 42) : point(34 * wide, 181, 31)
+        else if (rider)
+            hand = left ? point(-12, 175, 43) : type === 'scout' ? point(13, 175, 42) : point(34 * wide, 181, 31)
         else if (pack) hand = left ? point(-17, 121, lean + 23) : point(33, 106, 35)
         else if (type === 'engineer') hand = left ? point(-21, 92, 28) : point(34 * wide, 112, 34)
         else if (left) hand = point(-24 * wide, 116, 41)
@@ -95,6 +99,10 @@ function skeleton(owner: Army, type: UnitType, id: number) {
         lean,
         shoulderY,
         neck,
+        // A bow needs all three projectile joints. Other rigs can put the
+        // hem here without growing the atlas or changing the vertex layout.
+        hem: bow ? B.mount : pack ? B.parcel + 1 : B.arrow,
+        pennant: pike || type === 'cavalry' ? B.arrow + 1 : undefined,
         arms,
         legs,
         limbs,

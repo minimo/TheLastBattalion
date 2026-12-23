@@ -57,9 +57,13 @@ describe('nearby foot contact', () => {
                 expect(archer[B.string * 12]).not.toBe(0)
                 const foot = sample(rigs.player.pikeman, weight)
                 expect(solver.shadowChanged).toBe(true)
+                // These former spare slots now carry cloth and the spear flag.
+                expect(archer[rigs.player.archer.hem * 12]).not.toBe(0)
+                expect(foot[rigs.player.pikeman.hem * 12]).not.toBe(0)
+                expect(foot[rigs.player.pikeman.pennant! * 12]).not.toBe(0)
                 for (const [row, from] of [
-                    [archer, B.mount],
-                    [foot, B.arrow],
+                    [archer, B.mount + 1],
+                    [foot, B.arrow + 2],
                 ] as const) {
                     const offset = row[from * 12 + 7]!
                     for (let bone = from; bone < bones; bone++) {

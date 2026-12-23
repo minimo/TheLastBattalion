@@ -439,7 +439,7 @@ describe('army guard integration', () => {
             expect(mesh.castShadow).toBe(true)
             expect(mesh.customDepthMaterial).toBeInstanceOf(THREE.MeshDepthMaterial)
             Reflect.apply(mesh.onBeforeShadow, mesh, [])
-            expect(mesh.geometry.drawRange.count).toBe((distance < 60 ? 166 : 120) * 3)
+            expect(mesh.geometry.drawRange.count).toBe((distance < 60 ? 165 : 120) * 3)
             Reflect.apply(mesh.onAfterShadow, mesh, [])
             expect(mesh.geometry.drawRange).toEqual(range)
         }

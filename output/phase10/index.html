@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ユニット比較 | The Last Battalion</title>
+<style>
+    * {box-sizing:border-box}
+    body {background:#12191c;color:#f0eee4;margin:0 auto;padding:clamp(14px,3vw,48px);max-width:1760px;font:15px/1.6 system-ui}
+    h1 {font:600 clamp(22px,3vw,34px)/1.4 serif;margin:4px 0 20px;letter-spacing:.06em}
+    small,a {color:#dfc598}
+    small {letter-spacing:.23em;font-weight:650}
+    nav,header,section {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+    header {justify-content:space-between;margin-bottom:12px}
+    button {font:inherit;color:inherit;background:#222c30;border:1px solid #465358;border-radius:5px;padding:7px 15px;cursor:pointer}
+    button[aria-pressed=true] {background:#e1c89a;border-color:#e1c89a;color:#122126}
+    button:hover {border-color:#e1c89a}
+    a {text-underline-offset:4px}
+    nav {gap:18px}
+    p {color:#c7cfd0;margin:14px 0}
+    label {margin-left:auto}
+    input {accent-color:#e1c89a}
+    figure {margin:0;overflow:auto;border-radius:6px;border:1px solid #465358;background:#242930}
+    img {display:block;max-width:100%;margin:auto}
+    figure.full img {max-width:none}
+</style>
+<header>
+    <div><small>THE LAST BATTALION　/　PHASE 10</small><h1>ユニットの造形と装備</h1></div>
+    <nav><a href="../troop-motion.html">全兵種の動作 ↗</a><a href="../guard-motion.html">重装剣盾兵の動作 ↗</a></nav>
+</header>
+<section id="views" aria-label="表示内容">
+    <button>人間軍</button><button>魔王軍</button><button>人間軍のLOD</button><button>魔王軍のLOD</button><button>戦場</button>
+    <label><input type="checkbox" id="zoom"> 原寸表示</label>
+</section>
+<p id="caption"></p>
+<figure tabindex="0"><img alt=""></figure>
+<script>
+const views = document.querySelectorAll('button')
+const image = document.querySelector('img')
+const caption = document.querySelector('#caption')
+const files = ['human-portraits.png','demon-portraits.png','lod-player.png','lod-cpu.png','standard-noon-close.jpg']
+const before = ['human-before.png','demon-before.png']
+let active = 0
+function show(i, old=false) {
+    active = i
+    views.forEach((button,n)=>button.setAttribute('aria-pressed',String(i===n)))
+    image.src = old ? before[i] : files[i]
+    image.alt = views[i].textContent + (old ? ' 変更前' : ' 変更後')
+    caption.textContent = i<2 ? (old ? '変更前' : '変更後')+'　画像を押している間は変更前を表示します。上段は正面、下段は側面です。'
+        : i<4 ? '左からLOD 0〜4。距離による造形の違いがわかるよう、すべて同じ大きさに拡大しています。'
+        : '標準画質・昼。手前が人間軍、奥が魔王軍です。'
+}
+views.forEach((button,i)=>button.onclick=()=>show(i))
+image.ondragstart=e=>e.preventDefault()
+image.onpointerdown=e=>{
+    if(active>=2)return
+    image.setPointerCapture(e.pointerId)
+    show(active,true)
+}
+image.onlostpointercapture=()=>show(active)
+image.parentElement.onkeydown=e=>{if(e.code==='Space' && active<2){e.preventDefault();show(active,true)}}
+image.parentElement.onkeyup=e=>{if(e.code==='Space')show(active)}
+image.parentElement.onblur=()=>show(active)
+document.querySelector('#zoom').onchange=e=>image.parentElement.classList.toggle('full',e.target.checked)
+show(0)
+</script>
+</html>

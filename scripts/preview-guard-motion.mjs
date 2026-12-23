@@ -248,7 +248,8 @@ ${Object.entries({ Idle: '待機', Walk: '行軍', Run: '走行', Strike: '斬�
 <script>${bundle.outputFiles[0].text}
 window.ready=(${player})(${JSON.stringify(data.toString('base64'))})
 </script></html>`
-await writeFile(file, html)
+// The embedded Three.js shader strings contain mixed indentation.
+await writeFile(file, html.replace(/[ \t]+$/gm, '').replace(/^ +\t/gm, '\t'))
 if (process.argv.includes('--html')) process.exit(0)
 const { chromium } = createRequire(import.meta.url)('playwright')
 const browser = await chromium.launch({ channel: 'chrome', headless: true })

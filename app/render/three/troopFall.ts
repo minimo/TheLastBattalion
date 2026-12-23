@@ -385,6 +385,11 @@ export function bakeFalls(data: Uint16Array, bones: number, start: number, rig?:
             const pose = source.slice()
             const chest = rig?.rider ? mountedFall(pose, rig, d, k) : footFall(pose, rig, d, k)
             arms(pose, rig, chest, d, k, source)
+            if (rig) {
+                // Settle the cloth with the body, including the shared fall rows.
+                pose[rig.hem] = chest
+                if (rig.pennant !== undefined) pose[rig.pennant] = pose[B.right + 2]!
+            }
             const row = keyRow(start, d, k, guard)
             pose.forEach((matrix, bone) => {
                 for (let i = 0; i < 12; i++)

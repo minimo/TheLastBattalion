@@ -2,7 +2,7 @@
 import { guardLods } from './guard-lod.mjs'
 import assert from 'node:assert/strict'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { AnimationMixer, DataUtils, LoopOnce, Matrix4 } from 'three'
+import { AnimationMixer, DataUtils, LoopOnce, Matrix4, Vector3 } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { MeshoptSimplifier } from 'three/addons/libs/meshopt_simplifier.module.js'
 
@@ -26,6 +26,36 @@ for (let i = 0; i < position.count; i++) {
     assert.ok(Math.abs(1 - skinWeight.getX(i) - skinWeight.getY(i)) < 1e-5)
     joints.set([skinIndex.getX(i), skinIndex.getY(i), Math.round(255 * skinWeight.getY(i))], 3 * i)
     for (let j = 0; j < 3; j++) ao[3 * i + j] = Math.round(color.getComponent(i, j) * 255)
+}
+// Bake the same seam shading into both packs, leaving shield and sword
+// colours as authored. Mirror the Blender helmet and shin fit on LOD 2–4.
+const names = mesh.skeleton.bones.map((bone) => bone.name)
+function finish(points, normals, coords, shades, skin, hd) {
+    for (let i = 0; i < skin.length / 3; i++) {
+        const k = 3 * i
+        const bone = names[skin[k]]
+        if (bone === 'HandR' || bone === 'HandL') continue
+        const x = points[k],
+            y = points[k + 1]
+        const v = coords[2 * i + 1]
+        const tile = Math.floor(4 * coords[2 * i]) + 4 * Math.floor(4 * (hd ? 1 - v : v))
+        if (!hd && bone === 'Helm') {
+            points[k] = -0.034 + (x + 0.034) * 0.94
+            const n = new Vector3().fromArray(normals, k)
+            n.x /= 0.94
+            n.normalize().toArray(normals, k)
+        }
+        if (!hd && (bone === 'ShinL' || bone === 'ShinR')) {
+            const axis = bone === 'ShinL' ? -0.16 : 0.16
+            const calf = Math.max(0, 1 - Math.abs(y - 0.31) / 0.19)
+            points[k] += (x - axis) * (0.04 + 0.12 * calf)
+            points[k + 2] -= 0.009 * calf
+        }
+        let shade = 1
+        if (tile <= 2 || tile === 5 || tile === 6) shade = 0.88 + 0.12 * Math.max(0, normals[k + 1])
+        else if (tile === 8 || tile === 9) shade = 0.87 + 0.12 * Math.cos(53 * x + 4 * y)
+        for (let c = 0; c < 3; c++) shades[k + c] = Math.round(shades[k + c] * shade)
+    }
 }
 const mixer = new AnimationMixer(scene)
 const clips = {},
@@ -90,8 +120,11 @@ const [shell] = MeshoptSimplifier.simplifyWithAttributes(
     ['Prune'],
 )
 const medium = Uint16Array.from([...shell, ...retained])
-const [shadow] = MeshoptSimplifier.simplifySloppy(indices, position.array, 3, null, 275 * 3, 1)
-assert.ok(shadow.length > 0)
+const [coarse] = MeshoptSimplifier.simplifySloppy(indices, position.array, 3, null, 275 * 3, 1)
+// Grid clustering has discrete jumps. Cap its output with a final edge
+// collapse so a small change to a greave cannot grow the close shadow pass.
+const [shadow] = MeshoptSimplifier.simplify(coarse, position.array, 3, 166 * 3, 1)
+assert.ok(shadow.length > 0 && shadow.length <= 166 * 3)
 function pack(header, arrays) {
     const json = Buffer.from(JSON.stringify({ version: 3, ...header }))
     const prefix = Buffer.alloc(4 + Math.ceil(json.length / 4) * 4, 32)
@@ -99,6 +132,7 @@ function pack(header, arrays) {
     json.copy(prefix, 4)
     return Buffer.concat([prefix, ...arrays.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength))])
 }
+finish(position.array, normal.array, uv.array, ao, joints, true)
 const header = { vertices: position.count, indices: indices.length, medium: medium.length, shadow: shadow.length }
 await writeFile(
     new URL('guard.bin', dir),
@@ -107,7 +141,8 @@ await writeFile(
 
 // Ship the three small meshes and all motion with the game. Missing or late HD
 // files only affect surface detail. Colours/roughness use the source palette.
-const lod = guardLods(mesh.skeleton.bones.map((b) => b.name))
+const lod = guardLods(names)
+finish(lod.positions, lod.normals, lod.uv, lod.ao, lod.joints, false)
 const base = pack({ vertices: lod.positions.length / 3, ranges: lod.ranges, bones, clips }, [
     Float32Array.from(lod.positions),
     Float32Array.from(lod.normals),

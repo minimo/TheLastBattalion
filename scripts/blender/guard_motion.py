@@ -120,6 +120,20 @@ def weights(obj, y):
 for part in parts:
     for v in part.data.vertices:
         a,b,w = weights(part,v.co.z)
+        # Fit the wearable pieces to the rest skeleton before skinning.
+        # Blender local -Y is forward. The sword and shield stay untouched.
+        if a=='Helm':
+            v.co.x=-.034+.94*(v.co.x+.034)
+        elif a.startswith('Shin'):
+            axis=-.16 if a=='ShinL' else .16
+            calf=max(0,1-abs(v.co.z-.31)/.19)
+            v.co.x+=(v.co.x-axis)*(.04+.12*calf)
+            v.co.y+=.009*calf
+        elif part.name.split('.')[0]=='Knuckle':
+            grip=bones[a][1]
+            u=(v.co.x-grip.x)*(-25 if a=='HandL' else 25)
+            v.co.y-=.006-.012*u*u+.11*(v.co.z-grip.y)
+            v.co.z+=.005*u
         if a in cloth:
             cloth[a].append(to_game @ v.co)
         for name,weight in ((a,1-w),(b,w)):
@@ -236,7 +250,11 @@ def pose(kind,t,slope,rise):
         leg(m,side,*targets[side])
     lean=(.18 if run else .045 if move else 0)+.014*breath+.105*hit+.08*brace-.28*recoil-1.20*fall
     twist=-.15*wave+.26*wind-.27*hit-.28*follow+.19*recoil
-    m['Scabbard']=m['Pelvis'] @ around(scabbard,rot(.59*down+.84*fall,0,-.23*down))
+    # The weapon first connects at frame 12. Let the elbow and shoulder
+    # absorb its momentum before returning to guard. Cloth follows later.
+    stop=pulse(t,12/39,16/39,25/39) if kind=='Strike' else 0
+    swing=sin(t*tau-.8) if move else stop
+    m['Scabbard']=m['Pelvis'] @ around(scabbard,rot(.59*down+.84*fall+.085*swing,0,-.23*down))
     m['Chest']=m['Pelvis'] @ around(spine,rot(lean,twist,-.10*recoil+.10*down))
     m['Neck']=m['Chest'] @ around(neck,rot(-.30*lean*(1-fall),-.35*(twist+turn)))
     m['Helm']=m['Neck'] @ around(head,rot(.02*breath+.105*brace-.12*recoil+.16*down-.065*fall,-.43*(twist+turn)))
@@ -245,6 +263,10 @@ def pose(kind,t,slope,rise):
     for layer,part in enumerate(cloth):
         anchor=bones['Mantle'][1]
         local=rot(drape*(layer+1)/3 + .5*down*(1-fall),-.34*twist*(layer+1),0)
+        strength=(layer+1)/3
+        ripple=sin(2*t*tau-strength*1.7) if move else stop
+        lift=.095 if run else .035 if move else 0
+        local=local @ rot(strength*(lift+.046*ripple),0,.067*strength*swing)
         m[part]=m['Chest'] @ around(anchor,local)
         if kind=='Fall':
             gap=min((m[part] @ v).y for v in cloth[part])
@@ -256,6 +278,9 @@ def pose(kind,t,slope,rise):
             upper=(.39 if run else .24)*-wave+.30*wind-.88*hit-.59*follow+.36*recoil-.14*brace+.37*fall
             fore=-.10*wave-.70*wind+.19*hit+.71*follow+.10*recoil+.26*brace+.97*fall
             hand=.055*wave-.87*wind+.88*hit+1.41*follow-.16*brace+.82*fall
+            upper-=.054*stop
+            fore-=.095*stop
+            hand-=.14*stop
             lateral=.29*wind+.20*hit+.15*recoil+.70*down
             yaw=-.16*follow+.12*wind+.08*hit
         else:
