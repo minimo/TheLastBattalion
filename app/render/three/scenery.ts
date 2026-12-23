@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { TREE_CLEARANCE, type TrailOffset } from './forestFloor'
 import { detailLevel, grassDensity, LOD } from '../performance/lod'
 import { PLAYABLE_MAX, PLAYABLE_MIN } from '../../game/playableArea'
 import { createMulberry32, hashString } from '../../game/random'
@@ -11,7 +12,7 @@ import { applySurfaceSnow, applyPlantSnow } from './snowCover'
 /** 岩に雪が積もる順番（枯れ木の中での高さと同じ尺度。根元 0 〜 梢 1）。 */
 const ROCK_SNOW_PLACE = .6
 
-export function createScenery(grid: number[][], reserved: (x: number, y: number) => boolean, landscape: ReturnType<typeof createLandscape>, heightAt: (x: number, y: number) => number, theme: MapTheme, trail?: (x: number) => number) {
+export function createScenery(grid: number[][], reserved: (x: number, y: number) => boolean, landscape: ReturnType<typeof createLandscape>, heightAt: (x: number, y: number) => number, theme: MapTheme, trail?: TrailOffset) {
     const random = createMulberry32(hashString(JSON.stringify(grid)) ^ 7834)
     const trees: { x: number; z: number; h: number; scale: number }[] = []
     const rocks: { x: number; y: number; h: number; size: number }[] = []
@@ -25,12 +26,13 @@ export function createScenery(grid: number[][], reserved: (x: number, y: number)
         const slope = Math.hypot(heightAt(x + 3, y) - heightAt(x - 3, y), heightAt(x, y + 3) - heightAt(x, y - 3)) / 6
         if (slope > .85) continue
         const patch = landscape.noise(x * .011, y * .011)
+        const verge = trail ? Math.abs(trail(x, y)) : Infinity
         const inPlayable = x > PLAYABLE_MIN && x < PLAYABLE_MAX && y > PLAYABLE_MIN && y < PLAYABLE_MAX
-        if (outside > 4 && outside < 650 * S && patch > .1 && !(theme.trees.style === 'woodland' && inPlayable) && trees.length < theme.trees.outsideCount * area) trees.push({ x, z: y, h: h - .5, scale: .85 + random() * .7 })
-        if (h > theme.rocks.above && patch < -.3 && rocks.length < theme.rocks.count * area) rocks.push({ x, y, h, size: (outside > 100 ? 5 : 1.8) + random() * (outside > 100 ? 12 : 3) })
+        if (verge >= TREE_CLEARANCE && outside > 4 && outside < 650 * S && patch > .1 && !(theme.trees.style === 'woodland' && inPlayable) && trees.length < theme.trees.outsideCount * area) trees.push({ x, z: y, h: h - .5, scale: .85 + random() * .7 })
+        if (verge > 16 && h > theme.rocks.above && patch < -.3 && rocks.length < theme.rocks.count * area) rocks.push({ x, y, h, size: (outside > 100 ? 5 : 1.8) + random() * (outside > 100 ? 12 : 3) })
         if (h < 100 && outside < 350 * S && grass.length < theme.grass.count * area) {
             const size = .6 + random() * 1.2
-            if (!trail || Math.abs(y - trail(x)) > 6) grass.push({ x, y, h, size: size * (.82 + patch * .42) })
+            if (verge > 9) grass.push({ x, y, h, size: size * (.82 + patch * .42) })
         }
     }
     const group = new THREE.Group()

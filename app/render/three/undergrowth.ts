@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import type { TrailOffset } from './forestFloor'
 import { createMulberry32 } from '../../game/random'
 import { applyPlantSnow, applySurfaceSnow } from './snowCover'
 
@@ -56,7 +57,7 @@ const CAPACITY = (RINGS * 2 + 1) ** 2 * SAMPLES
 
 /** カメラ近傍だけに草と小石を敷く。区画の乱数は位置に固定し、移動で新しく入った列だけ地面を調べる。 */
 export function createUndergrowth(heightAt: (x: number, z: number) => number, reserved: (x: number, z: number) => boolean,
-    noise: (x: number, z: number) => number, trail?: (x: number) => number) {
+    noise: (x: number, z: number) => number, trail?: TrailOffset) {
     const group = new THREE.Group()
     const reach = { value: 94 }
     const batch = (geometry: THREE.BufferGeometry, capacity: number, height: number) => {
@@ -99,9 +100,9 @@ export function createUndergrowth(heightAt: (x: number, z: number) => number, re
             const x = (i + random()) * SIDE, z = (j + random()) * SIDE
             const rock = k % 10 === 0, frond = k % 80 === 1
             const patch = noise(x * .049, z * .049) + noise(x * .19, z * .19) * .38
-            const verge = trail ? Math.abs(z - trail(x)) : Infinity
-            if (frond && (patch < .18 || verge < 7)) continue
-            if (!rock && (verge < 5.6 + patch || patch < -.48 || random() > .8 + .53 * patch)) continue
+            const verge = trail ? Math.abs(trail(x, z)) : Infinity
+            if (frond && (patch < .18 || verge < 10)) continue
+            if (!rock && (verge < 8.3 + patch || patch < -.48 || random() > .8 + .53 * patch)) continue
             if (rock && random() > (verge < 8 ? .6 : .21)) continue
             const y = heightAt(x, z)
             if (y < 4 || y > 115 || reserved(x, z)) continue

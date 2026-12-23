@@ -94,10 +94,11 @@ export function createGroundMaterial(detail: THREE.Texture, floor: THREE.Texture
                 slope *= .28 + rock * .53;
                 float meadow = vCover.x * (1. - rock) * (1. - wet);
                 // この後に地形ごとの頂点色が乗るので、土は草地に対する倍率で指定する。
-                float track = (1. - smoothstep(3., 7., abs(vCover.z * 32.) + (1. - vCover.y) * 64. + 4. * soil + 1.7 * crumb)) * meadow;
+                float track = (1. - smoothstep(5., 10., abs(vCover.z * 32.) + (1. - vCover.y) * 64. + 4. * soil + 1.7 * crumb)) * meadow;
                 float bare = smoothstep(-.06, .21, soil + .31 * crumb + .36 * (clods.r - .5)) * meadow;
                 vec3 earth = vec3(.66, .30, .32) * (1. + .87 * soil);
                 diffuseColor.rgb = mix(diffuseColor.rgb, earth, max(track, bare * .61));
+                diffuseColor.rgb *= 1. + .28 * track;
                 warmth *= meadow * (1. - .72 * track);`}
                 diffuseColor.rgb *= max(.26, 1. + 1.32 * crumb + .19 * (clods.g - .5));
                 diffuseColor.rgb *= mix(vec3(1.), vec3(1.53, .91, .55), warmth);

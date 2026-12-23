@@ -4,18 +4,86 @@ import { TILE_PX } from '../../game/constants'
 import { FORT_DEPTH } from '../../game/fortLayout'
 import type { Fort } from '../../types/game'
 import { smooth } from './landscape'
+import { MESH_STEP } from './heightfield'
 
-/** 森の両陣の門を結ぶ踏み跡。地面、草、幹が同じ中心線を使う。通行判定は元のマスのまま。 */
-export function forestTrail(forts: Pick<Fort, 'x' | 'y' | 'kind'>[]) {
+type HeightAt = (x: number, z: number) => number
+export type TrailOffset = (x: number, z: number) => number
+export const TREE_CLEARANCE = TILE_PX * 1.75
+
+/** 正門を結ぶ東西方向の経路。各列で低く緩やかな道とその進入方向を記録し、東門から逆にたどる。 */
+export function forestTrail(forts: Pick<Fort, 'x' | 'y' | 'kind'>[], heightAt: HeightAt) {
     const [west, east] = forts.filter(f => f.kind === 'camp').sort((a, b) => a.x - b.x)
     if (!west || !east) return
     const start = west.x + FORT_DEPTH * TILE_PX / 2, end = east.x - FORT_DEPTH * TILE_PX / 2
     if (end <= start) return
+    const steps = Math.max(1, Math.round((end - start) / TILE_PX)), dx = (end - start) / steps
+    // 元の門間を結ぶ線の両側160mまで、地形の頂点と同じ2m間隔で調べる。
+    const range = 80, rows = 2 * range + 1, maxMove = 4
+    const baseline = (i: number) => west.y + (east.y - west.y) * smooth(0, steps, i)
+    const turns = new Int8Array((steps + 1) * rows)
+    let cost = new Float64Array(rows).fill(Infinity)
+    cost[range] = 0
+    for (let i = 1; i <= steps; i++) {
+        const x = start + i * dx, base = baseline(i)
+        const next = new Float64Array(rows).fill(Infinity)
+        // 門前は直進し、1マス前進する間の横移動を2マスまでに抑える。
+        const span = Math.min(range, maxMove * Math.max(0, Math.min(i, steps - i) - 2))
+        for (let row = range - span; row <= range + span; row++) {
+            const offset = (row - range) * MESH_STEP, z = base + offset
+            const h = heightAt(x, z)
+            // 路肩を含めて高台や崖を避ける。門が高い場所にある場合も、経路を途切れさせない。
+            const rise = Math.max(Math.abs(h - heightAt(x - dx, z)), Math.abs(h - heightAt(x + dx, z)),
+                Math.abs(h - heightAt(x, z - TILE_PX)), Math.abs(h - heightAt(x, z + TILE_PX)))
+            const terrain = .085 * rise ** 2 + .12 * Math.max(0, h - 36) ** 2
+            let best = Infinity, turn = 0
+            for (let move = -maxMove; move <= maxMove; move++) {
+                const prev = row - move
+                if (prev < 0 || prev >= rows || cost[prev] === Infinity) continue
+                const change = move - turns[(i - 1) * rows + prev]!
+                const candidate = cost[prev]! + .1 * move ** 2 + .16 * change ** 2
+                if (candidate < best) { best = candidate; turn = move }
+            }
+            next[row] = best + terrain + (offset / 360) ** 2
+            turns[i * rows + row] = turn
+        }
+        cost = next
+    }
+    const route = new Float64Array(steps + 1)
+    let row = range
+    for (let i = steps; i >= 0; i--) {
+        route[i] = baseline(i) + (row - range) * MESH_STEP
+        row -= turns[i * rows + row]!
+    }
+    // 折れ曲がりを丸め、中心線を地形の頂点間で補間する。門の内側は正門と同じ位置。
+    const centers = route.map((z, i) => i < 2 || i > steps - 2 ? z
+        : (route[i - 2]! + 4 * route[i - 1]! + 6 * z + 4 * route[i + 1]! + route[i + 2]!) / 16)
     return (x: number) => {
         if (x < west.x || x > east.x) return -Infinity
-        const d = x - start
-        const bend = 29 * Math.sin(d * .009) + 9 * Math.sin(d * .024) + 2 * Math.sin(d * .057)
-        return west.y + (east.y - west.y) * smooth(start, end, x) + bend * smooth(40, 190, Math.min(d, end - x))
+        if (x <= start) return west.y
+        if (x >= end) return east.y
+        const t = (x - start) / dx, i = Math.floor(t)
+        return centers[i]! + (centers[i + 1]! - centers[i]!) * (t - i)
+    }
+}
+
+/** 曲がり角の内側でも幅を保つため、描画と植生には最寄りの線分までの符号付き距離を使う。 */
+export function trailOffset(center: (x: number) => number): TrailOffset {
+    const reach = TILE_PX * 2
+    return (x, z) => {
+        const vertical = z - center(x)
+        if (Math.abs(vertical) > reach * 4) return vertical
+        let nearest = vertical * vertical
+        let px = Math.floor(x / MESH_STEP) * MESH_STEP - reach, pz = center(px)
+        for (; px < x + reach; px += MESH_STEP) {
+            const next = center(px + MESH_STEP)
+            if (Number.isFinite(pz) && Number.isFinite(next)) {
+                const dz = next - pz
+                const t = Math.max(0, Math.min(1, ((x - px) * MESH_STEP + (z - pz) * dz) / (MESH_STEP ** 2 + dz ** 2)))
+                nearest = Math.min(nearest, (x - px - t * MESH_STEP) ** 2 + (z - pz - t * dz) ** 2)
+            }
+            pz = next
+        }
+        return Math.sign(vertical) * Math.sqrt(nearest)
     }
 }
 

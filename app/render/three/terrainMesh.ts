@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import type { TrailOffset } from './forestFloor'
 import { detailLevel, LOD } from '../performance/lod'
 import { MAP_MIN, MAP_MAX, MESH_STEP, type Heightfield } from './heightfield'
 import { createLandscape, LANDSCAPE_RADIUS, TERRAIN_CENTER, smooth } from './landscape'
@@ -8,7 +9,7 @@ import { createTerrainLayout } from './terrainLayout'
 export { terrainIndices } from './terrainLayout'
 
 /** Shared world coordinates and normals prevent a visible join around the battlefield. */
-export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<typeof createLandscape>, material: THREE.Material, ground: MapTheme['ground'], trail?: (x: number) => number, layout = createTerrainLayout(field.size)) {
+export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<typeof createLandscape>, material: THREE.Material, ground: MapTheme['ground'], trail?: TrailOffset, layout = createTerrainLayout(field.size)) {
     const grassland = ['standard', 'greatRiver', 'meadow', 'forest', 'marsh'].includes(field.mapType)
     const make = (count: number) => ({
         positions: new Float32Array(count * 3), normals: new Int16Array(count * 3), colors: new Uint16Array(count * 3), cursor: 0,
@@ -41,22 +42,20 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
         buffers.colors[i + 2] = Math.min(1, color.b) * 65535
     }
     // 草地と踏み跡までの符号付き距離。道の両側をまたぐ粗い三角形でも中心線を補間できる。
-    const pathCenters = trail && Array.from({ length: field.size }, (_, i) => trail(MAP_MIN + i * MESH_STEP))
-    const cover = (positions: Float32Array, paths?: number[]) => {
+    const cover = (positions: Float32Array, path?: TrailOffset) => {
         const data = new Int8Array(positions.length)
         for (let i = 0, k = 0; i < positions.length; i += 3) {
             data[k++] = grassland ? 127 : 0
-            const center = paths?.[(i / 3) % field.size]
-            const offset = center === undefined ? 32 : positions[i + 2]! - center
+            const offset = path ? path(positions[i]!, positions[i + 2]!) : 32
             data[k++] = Number.isFinite(offset) ? 127 : 0
             data[k++] = Math.round(127 * Math.max(-1, Math.min(1, offset / 32)))
         }
         return new THREE.BufferAttribute(data, 3, true)
     }
     // 座標はそのまま、法線と色は正規化した16ビット。模様は座標から引くのでUVを持たない。
-    const attributesOf = (buffers: Buffers, paths?: number[]) => ({
+    const attributesOf = (buffers: Buffers, path?: TrailOffset) => ({
         position: new THREE.BufferAttribute(buffers.positions, 3),
-        cover: cover(buffers.positions, paths),
+        cover: cover(buffers.positions, path),
         normal: new THREE.BufferAttribute(buffers.normals, 3, true),
         color: new THREE.BufferAttribute(buffers.colors, 3, true),
     })
@@ -105,7 +104,7 @@ export function createTerrainMeshes(field: Heightfield, landscape: ReturnType<ty
             surroundIndices.push(a, b, a + ringSize, b, b + ringSize, a + ringSize)
         }
     })
-    const attributes = attributesOf(central, pathCenters)
+    const attributes = attributesOf(central, trail)
     // 根元にたまる暗い腐葉土。樹冠の動的な影と分け、伐採後も土の色は残す。
     const forestFloor = (trees: { x: number; z: number; scale: number }[]) => {
         if (!grassland) return

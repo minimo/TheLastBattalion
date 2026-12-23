@@ -3,7 +3,7 @@ import * as THREE from 'three'
 import { terrainIndices } from './terrainMesh'
 import { createGroundMaterial, createSurfaceDetail, createWaterMaterial } from './terrainSurface'
 import { createUndergrowth } from './undergrowth'
-import { createFloorDetail, forestTrail } from './forestFloor'
+import { createFloorDetail, forestTrail, trailOffset, TREE_CLEARANCE } from './forestFloor'
 import { FORT_DEPTH } from '../../game/fortLayout'
 import { TILE_PX } from '../../game/constants'
 import { MAP_THEME } from './mapTheme'
@@ -53,15 +53,40 @@ describe('森の踏み跡と下草', () => {
     it('東西どちらが自陣でも両端が正門に一致し、砦が一つなら道を作らない', () => {
         const west = { x: 200, y: 400, kind: 'camp' } as const
         const east = { x: 2800, y: 1200, kind: 'camp' } as const
-        const path = forestTrail([east, west])!
+        const path = forestTrail([east, west], () => 24)!
         const gate = FORT_DEPTH * TILE_PX / 2
         expect(path(west.x + gate)).toBe(west.y)
         expect(path(east.x - gate)).toBe(east.y)
-        expect(forestTrail([west])).toBeUndefined()
+        expect(forestTrail([west], () => 24)).toBeUndefined()
+    })
+
+    it('直線上の高台と急斜面を迂回し、滑らかに正門へ戻る', () => {
+        const west = { x: 280, y: 800, kind: 'camp' } as const
+        const east = { x: 2328, y: 800, kind: 'camp' } as const
+        const height = (x: number, z: number) => 22 + Math.min(36, Math.max(0, 200 - Math.hypot(x - 1304, z - 800)))
+        const path = forestTrail([west, east], height)!
+        const gate = FORT_DEPTH * TILE_PX / 2
+        expect(path(west.x + gate)).toBe(west.y)
+        expect(path(east.x - gate)).toBe(east.y)
+        expect(path(west.x - 1)).toBe(-Infinity)
+        expect(path(east.x + 1)).toBe(-Infinity)
+        for (let x = west.x + gate; x <= east.x - gate; x += 4) {
+            expect(height(x, path(x))).toBe(22)
+            expect(Math.abs(path(x) - path(x - 4))).toBeLessThanOrEqual(8)
+        }
+    })
+
+    it('斜めの道や曲がり角でも、幹の間隔は最寄りの路面までの距離で決める', () => {
+        const offset = trailOffset(x => Math.abs(x))
+        // 真横に計ると28より大きいが、実際は路肩に近い。
+        expect(offset(0, 32)).toBeCloseTo(32 / Math.SQRT2)
+        expect(offset(0, 32)).toBeLessThan(TREE_CLEARANCE)
+        expect(offset(0, -32)).toBe(-32)
+        expect(offset(10, 10)).toBe(0)
     })
 
     it('道と敷地を避け、画質や視点を戻すと元の場所に生える', () => {
-        const cover = createUndergrowth(() => 24, x => x < 0, () => .3, () => 0)
+        const cover = createUndergrowth(() => 24, x => x < 0, () => .3, (_, z) => z)
         const camera = new THREE.Vector3(10, 40, 0)
         const grass = cover.group.children[0] as THREE.InstancedMesh
         cover.update(camera, 1, 1)
@@ -69,7 +94,7 @@ describe('森の踏み跡と下草', () => {
         expect(count).toBeGreaterThan(100)
         const initial = grass.instanceMatrix.array.slice(0, 16 * count)
         for (let i = 0; i < count; i++) {
-            if (initial[16 * i + 12]! < 0 || Math.abs(initial[16 * i + 14]!) < 5) throw new Error('敷地か道の上に草がある')
+            if (initial[16 * i + 12]! < 0 || Math.abs(initial[16 * i + 14]!) < 8) throw new Error('敷地か道の上に草がある')
         }
         cover.update(camera, .65, .4)
         expect(grass.count).toBeLessThan(count)

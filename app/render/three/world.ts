@@ -8,7 +8,7 @@ import { createLandscape, LANDSCAPE_RADIUS, TERRAIN_CENTER } from './landscape'
 import { createWaterMaterial } from './terrainSurface'
 import type { TerrainLayout } from './terrainLayout'
 import { createTerrainMeshes } from './terrainMesh'
-import { forestTrail } from './forestFloor'
+import { forestTrail, trailOffset, TREE_CLEARANCE } from './forestFloor'
 import { createScenery } from './scenery'
 import type { ModelKit } from './models'
 import { createFortGroundSampler, fortFootprint, gridToLocal, inForestClearing, localToWorld } from '../../game/fortLayout'
@@ -41,7 +41,8 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit, layo
     // 砦の敷地と正門前、城の周りには木・岩・草を置かない。
     const reserved = (x: number, y: number) => inCastle(x, y) || foundations.some(f => x > f.minX - 14 && x < f.maxX + 14 && y > f.minY - 14 && y < f.maxY + 14)
     const landscape = createLandscape(grid, coreField, [], shape)
-    const trail = mapType === 'forest' ? forestTrail(camps) : undefined
+    const center = mapType === 'forest' ? forestTrail(camps, landscape.heightAt) : undefined
+    const trail = center && trailOffset(center)
     const terrainMeshes = createTerrainMeshes(coreField, landscape, kit.surfaces.ground, theme.ground, trail, layout)
     const field = { ...coreField, heightAt: terrainMeshes.heightAt,
         surfaceAt: (x: number, y: number) => landscape.inside(x, y) ? landscape.surfaceAt(x, y) : Math.max(0, terrainMeshes.heightAt(x, y)),
@@ -106,16 +107,13 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit, layo
         }
     }
     bridges.finish()
-    // 森林: 遠景の端まで、すべての林のマスに木を1本ずつ立て、陣地の周りの伐採地には切り株を残す。
+    // 森林では林道を空け、陣地の周りの伐採地には切り株を残す。
     const stumps: typeof trees = []
     if (mapType === 'forest') for (let j = 0; j < grid.length; j++) for (let i = 0; i < grid.length; i++) {
         const t = getTerrainTile(source, i, j)
         const tx = i * TILE_PX + Math.sin(i * 17 + j * 31) * 5
-        const center = j * TILE_PX, path = trail?.(tx)
-        let tz = center + Math.cos(i * 13 + j * 7) * 5
-        // 幹だけを同じマスの路肩側へ寄せ、伐採・視界のマスは変えない。
-        if (path !== undefined && Math.abs(tz - path) < 7) tz = center + (center < path ? -7 : 7)
-        if (reserved(tx, tz)) continue
+        const tz = j * TILE_PX + Math.cos(i * 13 + j * 7) * 5
+        if (reserved(tx, tz) || (trail && Math.abs(trail(tx, tz)) < TREE_CLEARANCE)) continue
         // 部隊の動けない遠景は1マスおきに立て、木を大きくして茂り方を保つ。
         const distant = tx < PLAYABLE_MIN || tx > PLAYABLE_MAX || tz < PLAYABLE_MIN || tz > PLAYABLE_MAX
         if (t >= 31 && t <= 41) { if (!distant || (i + j) % 2 === 0) trees.push({ x: tx, z: tz, h: field.heightAt(tx, tz), scale: (.85 + .25 * (1 + Math.sin(i * 3 + j))) * (distant ? DISTANT_TREE_SCALE : 1) }) }
