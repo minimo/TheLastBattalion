@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { createTreeOverview } from './treeOverview'
 import { createTreeCulling } from '../performance/shadows'
 import { detailLevel, LOD } from '../performance/lod'
 import { connectCrowns, connectTrunks, treeDetailUpdater, type Crown } from './treeLod'
@@ -19,7 +20,7 @@ type TreeInstance = [THREE.InstancedMesh, number]
 
 /** 木を描き、マスを指定して消せるようにする（拠点の建設で切り払う）。切り株は残さない。 */
 export function createForest(trees: Tree[], kit: ForestKit, style: MapTheme['trees'] = { style: 'broadleaf', outsideCount: 0 }) {
-    const { group, parts, locate, update, cull, destroy } = createTrees(trees, kit, style)
+    const { group, parts, locate, update, cull, clearOverview, destroy } = createTrees(trees, kit, style)
     const instancesOf = locate ?? ((tree: number) => (parts ?? []).flatMap(([mesh, perTree]) => Array.from({ length: perTree }, (_, k) => [mesh, tree * perTree + k] as TreeInstance)))
     const treesInCell = new Map<string, number[]>()
     trees.forEach((tree, i) => {
@@ -38,6 +39,7 @@ export function createForest(trees: Tree[], kit: ForestKit, style: MapTheme['tre
                 const key = `${gx},${gy}`
                 if (felled.has(key)) continue
                 felled.add(key)
+                clearOverview?.()
                 for (const tree of treesInCell.get(key) ?? []) for (const [mesh, index] of instancesOf(tree)) {
                     const matrix = new THREE.Matrix4()
                     mesh.getMatrixAt(index, matrix)
@@ -49,6 +51,7 @@ export function createForest(trees: Tree[], kit: ForestKit, style: MapTheme['tre
         },
         /** 切り払った木を元に戻す（同じ地図で戦い直すとき）。 */
         regrow() {
+            if (originals.length) clearOverview?.()
             for (const { mesh, index, matrix } of originals) {
                 mesh.setMatrixAt(index, matrix)
                 mesh.instanceMatrix.needsUpdate = true
@@ -389,6 +392,27 @@ function buildWoodlandTree(detail: typeof WOODLAND_LEVELS[number], snowy: boolea
     return { woodGeometry, crown, woodShadowCount }
 }
 
+function treeViews(group: THREE.Group, chunks: Parameters<typeof treeDetailUpdater>[1], policy: typeof LOD.woodland | typeof LOD.broadleaf) {
+    const overview = createTreeOverview(group, chunks)
+    const update = treeDetailUpdater(group, chunks, policy)
+    const cull = createTreeCulling(chunks)
+    return {
+        clearOverview: overview.clear,
+        dispose: overview.dispose,
+        update(camera: THREE.Vector3, scale: number) {
+            overview.clear()
+            update(camera, scale)
+        },
+        cull(camera: THREE.Camera, offset: THREE.Vector3, light?: THREE.Frustum) {
+            if (light) overview.pack(camera, light)
+            else {
+                overview.clear()
+                cull(camera, offset)
+            }
+        },
+    }
+}
+
 /**
  * 森林の木。数が桁違いに多いので、形は段階ごとに1本ぶんだけ作って共有し、向きと大きさだけを変える。
  * 木を区画に分けて画面外の区画を描かず、区画ごとにカメラからの距離で段階を切り替える。
@@ -482,8 +506,9 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, kind: 'woodland' | '
         group.add(views[0]!)
         return { views, box, level: 0 }
     })
-    const update = treeDetailUpdater(group, chunks, LOD.woodland)
-    return { group, update, cull: createTreeCulling(chunks), locate: (tree: number): TreeInstance[] => [where[tree]!], destroy() {
+    const views = treeViews(group, chunks, LOD.woodland)
+    return { group, update: views.update, cull: views.cull, clearOverview: views.clearOverview, locate: (tree: number): TreeInstance[] => [where[tree]!], destroy() {
+        views.dispose()
         meshes.forEach(mesh => mesh.dispose())
         if (pine) bark.dispose()
         for (const { woodGeometry, crown } of levels) { woodGeometry.dispose(); crown.geometry.dispose() }
@@ -491,7 +516,7 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, kind: 'woodland' | '
     } }
 }
 
-function createTrees(trees: Tree[], kit: ForestKit, style: NonNullable<MapTheme['trees']>): { group: THREE.Group; parts?: TreePart[]; cull?: ReturnType<typeof createTreeCulling>; locate?: (tree: number) => TreeInstance[]; update?: (camera: THREE.Vector3, scale: number) => void; destroy(): void } {
+function createTrees(trees: Tree[], kit: ForestKit, style: NonNullable<MapTheme['trees']>): { group: THREE.Group; parts?: TreePart[]; cull?: ReturnType<typeof treeViews>['cull']; clearOverview?: () => void; locate?: (tree: number) => TreeInstance[]; update?: (camera: THREE.Vector3, scale: number) => void; destroy(): void } {
     if (style.style === 'palm') return createPalms(trees, kit)
     if (style.style === 'dead') return createDeadTrees(trees, kit, style.barkColor ?? 0x4d463e)
     if (style.style === 'snowy') return createWoodlandTrees(trees, kit, 'snowy')
@@ -515,7 +540,8 @@ function createTrees(trees: Tree[], kit: ForestKit, style: NonNullable<MapTheme[
     return { group,
         locate(i) { const id = indices[i]!; return id < 0 ? pine.locate(-id - 1) : broad.locate(id) },
         update(camera, scale) { broad.update(camera, scale); pine.update(camera, scale) },
-        cull(camera, offset) { broad.cull(camera, offset); pine.cull(camera, offset) },
+        cull(camera, offset, light) { broad.cull(camera, offset, light); pine.cull(camera, offset, light) },
+        clearOverview() { broad.clearOverview(); pine.clearOverview() },
         destroy() { broad.destroy(); pine.destroy() },
     }
 }
@@ -670,8 +696,9 @@ function createBroadleafTrees(trees: Tree[], kit: ForestKit) {
         })
         return { views, box, level: 0 }
     })
-    const update = treeDetailUpdater(group, chunks, LOD.broadleaf)
-    return { group, update, cull: createTreeCulling(chunks), locate: (tree: number): TreeInstance[] => where[tree]!, destroy() {
+    const views = treeViews(group, chunks, LOD.broadleaf)
+    return { group, update: views.update, cull: views.cull, clearOverview: views.clearOverview, locate: (tree: number): TreeInstance[] => where[tree]!, destroy() {
+        views.dispose()
         meshes.forEach(mesh => mesh.dispose())
         trunkGeometry.dispose(); farTrunkGeometry.dispose(); distantTrunkGeometry.dispose()
         middleBranch.dispose(); farTrunk.dispose()

@@ -9,21 +9,37 @@ export function createSpatialHash(cellSize = 16) {
     const cols = Math.ceil((PLAYABLE_SIZE + PADDING * 2) / cellSize)
     const head = new Int32Array(cols * cols)
     // 所属はティック中に変わらない。混在するセルでは元の連結リストの順を保つ。
-    const armies = new Uint8Array(cols * cols)
+    const byArmy = { player: new Int32Array(head.length), cpu: new Int32Array(head.length) }
+    let nextInArmy = new Int32Array(1024)
     let next = new Int32Array(1024)
     let items: Soldier[] = []
+    // 押し合い中だけ密な配列から位置を読む。移動後の兵はその場で書き戻し、セルの順番は固定する。
+    let positions = new Float64Array(0)
+    let tracking = false
     const cellOf = (v: number) => Math.max(0, Math.min(cols - 1, Math.floor((v - min) / cellSize)))
     return {
-        rebuild(soldiers: Soldier[]) {
+        rebuild(soldiers: Soldier[], trackPositions = false) {
+            tracking = trackPositions
             head.fill(-1)
-            armies.fill(0)
-            if (next.length < soldiers.length) next = new Int32Array(soldiers.length * 2)
+            byArmy.player.fill(-1)
+            byArmy.cpu.fill(-1)
+            if (next.length < soldiers.length) {
+                next = new Int32Array(soldiers.length * 2)
+                nextInArmy = new Int32Array(next.length)
+            }
+            if (tracking && positions.length < soldiers.length * 2) positions = new Float64Array(next.length * 2)
             items = soldiers
             for (let i = 0; i < soldiers.length; i++) {
                 const s = soldiers[i]!
                 if (s.state === 'dead') continue
+                if (tracking) {
+                    positions[i * 2] = s.x
+                    positions[i * 2 + 1] = s.y
+                }
                 const c = cellOf(s.y) * cols + cellOf(s.x)
-                armies[c] = armies[c]! | (s.owner === 'player' ? 1 : 2)
+                const army = byArmy[s.owner]
+                nextInArmy[i] = army[c]!
+                army[c] = i
                 next[i] = head[c]!
                 head[c] = i
             }
@@ -43,31 +59,36 @@ export function createSpatialHash(cellSize = 16) {
          */
         collectNear(x: number, y: number, radius: number, out: Soldier[], owner?: Army) {
             const x0 = cellOf(x - radius), x1 = cellOf(x + radius), y0 = cellOf(y - radius), y1 = cellOf(y + radius)
-            const wanted = owner === undefined ? 3 : owner === 'player' ? 1 : 2
+            const first = owner === undefined ? head : byArmy[owner]
+            const link = owner === undefined ? next : nextInArmy
             let count = 0
             for (let cy = y0; cy <= y1; cy++) {
                 const end = cy * cols + x1
                 for (let c = cy * cols + x0; c <= end; c++) {
-                    if (!(armies[c]! & wanted)) continue
-                    for (let i = head[c]!; i !== -1; i = next[i]!) {
-                        const soldier = items[i]!
-                        if (owner === undefined || soldier.owner === owner) out[count++] = soldier
-                    }
+                    for (let i = first[c]!; i !== -1; i = link[i]!) out[count++] = items[i]!
                 }
             }
             return count
         },
+        /** rebuild で位置を記録した場合、移動と押し合いが完了した兵から順に呼ぶ。 */
+        updatePosition(index: number, s: Soldier) {
+            positions[index * 2] = s.x
+            positions[index * 2 + 1] = s.y
+        },
         /** 押し合いの候補。セルはティック先頭の配置、距離は移動後の最新位置で調べる。 */
-        collectContacts(s: Soldier, radius: number, reach: number, out: Soldier[]) {
+        collectContacts(s: Soldier, radius: number, reach: number, out: Soldier[], owner?: Army) {
+            const first = owner === undefined ? head : byArmy[owner]
+            const link = owner === undefined ? next : nextInArmy
             const x = s.x, y = s.y, reach2 = reach * reach
             const x0 = cellOf(x - radius), x1 = cellOf(x + radius), y0 = cellOf(y - radius), y1 = cellOf(y + radius)
             let count = 0
             for (let cy = y0; cy <= y1; cy++) for (let cx = x0; cx <= x1; cx++) {
-                for (let i = head[cy * cols + cx]!; i !== -1; i = next[i]!) {
-                    const other = items[i]!
-                    if (other === s) continue
-                    const dx = x - other.x, dy = y - other.y
-                    if (dx * dx + dy * dy < reach2) out[count++] = other
+                for (let i = first[cy * cols + cx]!; i !== -1; i = link[i]!) {
+                    const dx = x - (tracking ? positions[2 * i]! : items[i]!.x)
+                    const dx2 = dx * dx
+                    if (dx2 >= reach2) continue
+                    const dy = y - (tracking ? positions[2 * i + 1]! : items[i]!.y)
+                    if (dx2 + dy * dy < reach2 && items[i] !== s) out[count++] = items[i]!
                 }
             }
             return count

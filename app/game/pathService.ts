@@ -26,7 +26,8 @@ const index = (x: number, y: number) => (y - PLAYABLE_GRID_MIN) * W + x - PLAYAB
 /** 同じ目的地へ向かう兵が、前の兵の探索を途中から続ける。確定済みのマスは1ビットずつ持つ。 */
 interface CostField {
     cost: Float32Array
-    heap: number[]
+    buckets: (number[] | undefined)[]
+    cursor: number
     done: Uint32Array
 }
 const settled = (field: CostField, cell: number) => (field.done[cell >>> 5]! & (1 << (cell & 31))) !== 0
@@ -48,12 +49,13 @@ export function createPathService(grid: number[][]) {
     const height = new Float32Array(W * W)
     const readCell = (x: number, y: number) => {
         const i = index(x, y)
-        const wall = getConstructionTile(grid, x, y) === TILE.WALL
+        const tile = getPlayableTile(grid, x, y)
+        const wall = tile === TILE.WALL && getConstructionTile(grid, x, y) === TILE.WALL
         for (const m of MOBILITIES) {
-            tileCost[m][i] = getTileCost(grid, x, y, m)
+            tileCost[m][i] = getTileCost(grid, x, y, m, tile)
             routeCost[m][i] = wall ? CONSTRUCTION_WALL_ROUTE_COST : tileCost[m][i]!
         }
-        dry[i] = Number.isFinite(tileCost.foot[i]!) && getPlayableTile(grid, x, y) !== TILE.WATER ? 1 : 0
+        dry[i] = Number.isFinite(tileCost.foot[i]!) && tile !== TILE.WATER ? 1 : 0
         height[i] = getCellHeight(grid, x, y)
     }
     for (let y = PLAYABLE_GRID_MIN; y <= PLAYABLE_GRID_MAX; y++) for (let x = PLAYABLE_GRID_MIN; x <= PLAYABLE_GRID_MAX; x++) readCell(x, y)
@@ -125,46 +127,29 @@ export function createPathService(grid: number[][]) {
         if (existing) return existing
         if (builtFields.size >= BUILT_FIELD_LIMIT) builtFields.clear()
         const cost = new Float32Array(W * W).fill(Infinity)
-        const heap: number[] = []
+        const buckets: CostField['buckets'] = []
         if (inside(gx, gy)) {
             cost[index(gx, gy)] = 0
-            heap.push(index(gx, gy))
+            buckets[0] = [index(gx, gy)]
         }
-        const field = { cost, heap, done: new Uint32Array(Math.ceil(W * W / 32)) }
+        const field = { cost, buckets, cursor: 0, done: new Uint32Array(Math.ceil(W * W / 32)) }
         builtFields.set(key, field)
         return field
     }
     /** 目的地から逆向きにDijkstra。移動コストは正なので、出発マスの確定時に下り経路も確定している。 */
-    const expandField = (field: CostField, route: Float32Array, start: number) => {
-        const { cost, heap, done } = field
-        if (!heap.length || settled(field, start)) return
-        const push = (k: number) => {
-            heap.push(k)
-            for (let i = heap.length - 1; i > 0;) {
-                const p = (i - 1) >> 1
-                if (cost[heap[p]!]! <= cost[heap[i]!]!) break
-                const swap = heap[p]!; heap[p] = heap[i]!; heap[i] = swap
-                i = p
+    const expandField = (field: CostField, route: Float32Array, start: number, budget = Infinity) => {
+        const { cost, buckets, done } = field
+        if (settled(field, start)) return true
+        // 1歩のコストは地形・坂・斜め移動を含めて必ず1以上。区間 [n, n+1) のマスから
+        // 同一区間の別のマスを改善することはない。小数部は保持し、処理順だけを整数部でまとめる。
+        while (field.cursor < buckets.length) {
+            const bucket = buckets[field.cursor]
+            if (!bucket?.length) {
+                buckets[field.cursor++] = undefined
+                continue
             }
-        }
-        const pop = () => {
-            const top = heap[0]!, last = heap.pop()!
-            if (heap.length) {
-                heap[0] = last
-                for (let i = 0; ;) {
-                    let m = i
-                    const l = 2 * i + 1, r = l + 1
-                    if (l < heap.length && cost[heap[l]!]! < cost[heap[m]!]!) m = l
-                    if (r < heap.length && cost[heap[r]!]! < cost[heap[m]!]!) m = r
-                    if (m === i) break
-                    const swap = heap[m]!; heap[m] = heap[i]!; heap[i] = swap
-                    i = m
-                }
-            }
-            return top
-        }
-        while (heap.length) {
-            const k = pop()
+            if (budget-- <= 0) return false
+            const k = bucket.pop()!
             if (settled(field, k)) continue
             done[k >>> 5] = done[k >>> 5]! | (1 << (k & 31))
             // 戦場の全マスを8方向に調べるので、マスの番号のまま計算する（配列の分解や座標への戻しを挟まない）。
@@ -177,45 +162,47 @@ export function createPathService(grid: number[][]) {
                 if (settled(field, c) || !Number.isFinite(route[c]!)) continue
                 // c → n の斜め移動が角の通行不可セルを跨がないこと（findPathと同じ規則）
                 if (dx !== 0 && dy !== 0 && (!Number.isFinite(route[c - dx]!) || !Number.isFinite(route[c - dy * W]!))) continue
-                const next = cost[k]! + stepCost(route, c, k, DIR_BASE[d]!)
-                if (next < cost[c]!) { cost[c] = next; push(c) }
+                // 格納後の Float32 と同じ値で区間を選ぶ。異なる区間に移った古い候補は確定済みの判定で除く。
+                const previous = cost[c]!
+                // 坂の倍率は1以上。平坦でも更新できないマスの勾配を計算しない。
+                if (cost[k]! + DIR_BASE[d]! * route[k]! >= previous) continue
+                const next = Math.fround(cost[k]! + stepCost(route, c, k, DIR_BASE[d]!))
+                if (next >= previous) continue
+                cost[c] = next
+                const band = Math.floor(next)
+                if (band !== Math.floor(previous)) (buckets[band] ??= []).push(c)
             }
             // 次の兵がこのマスを経由できるよう、周囲への更新を済ませてから中断する。
             if (k === start) break
         }
+        return true
     }
 
     /** コスト場を下りながら経路を作り、findPathと同様に同方向の中間点を省く。 */
     const trace = (cost: Float32Array, route: Float32Array, sx: number, sy: number, goal: Point): Point[] | undefined => {
         if (!inside(sx, sy) || !Number.isFinite(cost[index(sx, sy)]!)) return undefined
-        const cells: Point[] = [{ x: sx, y: sy }]
-        let x = sx, y = sy
-        while (cost[index(x, y)]! > 0 && cells.length < W * 4) {
-            let best = Infinity, bx = x, by = y
-            for (const [dx, dy, base] of DIRS) {
-                const nx = x + dx, ny = y + dy
+        const path: Point[] = [{ x: sx * TILE_PX, y: sy * TILE_PX }]
+        let x = sx, y = sy, direction = -1
+        for (let steps = 1; steps < W * 4; steps++) {
+            const from = index(x, y)
+            if (cost[from]! <= 0) break
+            let best = Infinity, chosen = -1
+            for (let d = 0; d < 8; d++) {
+                const dx = DIR_X[d]!, dy = DIR_Y[d]!, nx = x + dx, ny = y + dy
                 if (!inside(nx, ny)) continue
                 const n = index(nx, ny)
                 if (!Number.isFinite(cost[n]!)) continue
-                if (dx !== 0 && dy !== 0 && (!Number.isFinite(route[index(x + dx, y)]!) || !Number.isFinite(route[index(x, y + dy)]!))) continue
-                const total = stepCost(route, index(x, y), n, base) + cost[n]!
-                if (total < best) { best = total; bx = nx; by = ny }
+                if (dx !== 0 && dy !== 0 && (!Number.isFinite(route[from + dx]!) || !Number.isFinite(route[from + dy * W]!))) continue
+                const total = stepCost(route, from, n, DIR_BASE[d]!) + cost[n]!
+                if (total < best) { best = total; chosen = d }
             }
-            if (bx === x && by === y) break
-            x = bx; y = by
-            cells.push({ x, y })
+            if (chosen < 0) break
+            if (direction !== -1 && chosen !== direction) path.push({ x: x * TILE_PX, y: y * TILE_PX })
+            direction = chosen
+            x += DIR_X[chosen]!
+            y += DIR_Y[chosen]!
         }
-        const path: Point[] = []
-        for (let i = 0; i < cells.length; i++) {
-            const p = cells[i]!
-            if (i > 0 && i < cells.length - 1) {
-                const prev = cells[i - 1]!, next = cells[i + 1]!
-                if (p.x - prev.x === next.x - p.x && p.y - prev.y === next.y - p.y) continue
-            }
-            path.push({ x: p.x * TILE_PX, y: p.y * TILE_PX })
-        }
-        if (path.length === 1) path.push({ ...goal })
-        else path[path.length - 1] = { ...goal }
+        path.push({ ...goal })
         return path
     }
 
@@ -223,6 +210,16 @@ export function createPathService(grid: number[][]) {
         /** 戦略目標を登録する。コスト場は初めて経路を求めたときに作る。 */
         addGoal(goalKey: string, goal: Point) {
             if (!fields.has(goalKey)) fields.set(goalKey, { goal: { ...goal }, searches: {} })
+        },
+        /** 布陣中に逆探索の一部だけ進める。経路や命令は確定せず、開戦後は同じキューから続ける。 */
+        prepare(goalKey: string, from: Point, mobility: Mobility, budget: number) {
+            const field = fields.get(goalKey)
+            const x = Math.round(from.x / TILE_PX), y = Math.round(from.y / TILE_PX)
+            if (!field || !inside(x, y)) return true
+            const route = routeCost[mobility], start = index(x, y)
+            if (!Number.isFinite(route[start]!)) return true
+            const search = field.searches[mobility] ??= buildField(field.goal, mobility)
+            return expandField(search, route, start, budget)
         },
         /** 建設物の完成・破壊でマスの地形が変わったら読み直す。コスト場は使うときに順次作り直す。 */
         refresh(cells: { gx: number; gy: number }[]) {
@@ -276,9 +273,16 @@ export function createPathService(grid: number[][]) {
             if (cache.size > CACHE_LIMIT) cache.clear()
             const field = fields.get(goalKey)
             if (field) {
-                const search = field.searches[mobility] ??= buildField(field.goal, mobility)
-                if (inside(gx, gy)) expandField(search, routeCost[mobility], index(gx, gy))
-                const path = trace(search.cost, routeCost[mobility], gx, gy, field.goal) ?? [{ x: gx * TILE_PX, y: gy * TILE_PX }, { ...field.goal }]
+                // 目的地からの逆探索では通行不能な始点を確定できない。建設物の柵は迂回用の
+                // 有限コストを持つので、歩行判定ではなく経路選択用のコストで判定する。
+                const route = routeCost[mobility]
+                let path: Point[] | undefined
+                if (inside(gx, gy) && Number.isFinite(route[index(gx, gy)]!)) {
+                    const search = field.searches[mobility] ??= buildField(field.goal, mobility)
+                    expandField(search, route, index(gx, gy))
+                    path = trace(search.cost, route, gx, gy, field.goal)
+                }
+                path ??= [{ x: gx * TILE_PX, y: gy * TILE_PX }, { ...field.goal }]
                 cache.set(key, path)
                 return path
             }

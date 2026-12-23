@@ -3,15 +3,16 @@ import { createBridgeBatches } from './bridgeBatches'
 import { createForest, createStumps } from './forest'
 import { TILE, TILE_PX } from '../../game/constants'
 import type { Fort } from '../../types/game'
-import { BRIDGE_HEIGHT, createHeightfield } from './heightfield'
+import { BRIDGE_HEIGHT } from './heightfield'
 import { createLandscape, LANDSCAPE_RADIUS, TERRAIN_CENTER } from './landscape'
 import { createWaterMaterial } from './terrainSurface'
+import type { TerrainLayout } from './terrainLayout'
 import { createTerrainMeshes } from './terrainMesh'
 import { forestTrail } from './forestFloor'
 import { createScenery } from './scenery'
 import type { ModelKit } from './models'
 import { createFortGroundSampler, fortFootprint, gridToLocal, inForestClearing, localToWorld } from '../../game/fortLayout'
-import { getTerrainTile, PLAYABLE_MAX, PLAYABLE_MIN } from '../../game/playableArea'
+import { getPlayableLandscape, getTerrainTile, PLAYABLE_MAX, PLAYABLE_MIN } from '../../game/playableArea'
 import { CASTLE_DEPTH, CASTLE_WIDTH, castleCellAt, castleRadiusAt } from '../../game/castleLayout'
 import { mapTypeOf } from '../../game/mapType'
 import { MAP_THEME } from './mapTheme'
@@ -21,12 +22,13 @@ import { createReeds } from './reeds'
 /** 遠景の木の大きさの倍率（本数を減らした分、樹冠を広げる）。 */
 const DISTANT_TREE_SCALE = 1.3
 
-export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
+export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit, layout?: TerrainLayout) {
     const mapType = mapTypeOf(grid), theme = MAP_THEME[mapType]
     const source = grid
     grid = grid.map(row => Array.from(row))
     const group = new THREE.Group()
-    const coreField = createHeightfield(grid, [], mapType)
+    // 戦闘と描画は同じ標高を読み、砦の整地だけを描画側で重ねる。
+    const coreField = getPlayableLandscape(source).field
     const marsh = marshFor(source, mapType)
     const camps = forts.filter(fort => fort.kind === 'camp'), castles = forts.filter(fort => fort.kind === 'castle')
     const foundations = camps.map(fort => fortFootprint(fort))
@@ -40,7 +42,7 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit) {
     const reserved = (x: number, y: number) => inCastle(x, y) || foundations.some(f => x > f.minX - 14 && x < f.maxX + 14 && y > f.minY - 14 && y < f.maxY + 14)
     const landscape = createLandscape(grid, coreField, [], shape)
     const trail = mapType === 'forest' ? forestTrail(camps) : undefined
-    const terrainMeshes = createTerrainMeshes(coreField, landscape, kit.surfaces.ground, theme.ground, trail)
+    const terrainMeshes = createTerrainMeshes(coreField, landscape, kit.surfaces.ground, theme.ground, trail, layout)
     const field = { ...coreField, heightAt: terrainMeshes.heightAt,
         surfaceAt: (x: number, y: number) => landscape.inside(x, y) ? landscape.surfaceAt(x, y) : Math.max(0, terrainMeshes.heightAt(x, y)),
     }

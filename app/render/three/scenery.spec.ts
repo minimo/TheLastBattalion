@@ -188,6 +188,32 @@ describe('景観の描画', () => {
         tent.dispose()
     })
 
+    it('共有頂点のある箱と押し出し形状を、回転・非均等拡縮したまま結合する', () => {
+        const kit = makeKit(), owner = createResources()
+        const group = new THREE.Group(), arch = gateArch(48, 16)
+        const box = kit.part(group, kit.box, kit.surfaces.wood, 3, 2, 7, 2, 4, 5)
+        const gate = kit.part(group, arch, kit.surfaces.wood, -5, 4, 3, 1, 2, .8)
+        box.rotation.z = .4
+        gate.rotation.y = -.7
+        const expected = [box, gate].map(mesh => {
+            mesh.updateMatrix()
+            return new THREE.BufferGeometry().copy(mesh.geometry).applyMatrix4(mesh.matrix)
+        })
+        kit.bake(group, owner)
+        const merged = (group.children[0] as THREE.Mesh).geometry
+        for (const name of ['position', 'normal', 'uv']) {
+            expect(Array.from(merged.getAttribute(name).array)).toEqual(expected.flatMap(g => Array.from(g.getAttribute(name).array)))
+        }
+        const offset = kit.box.getAttribute('position').count
+        expect(Array.from(merged.index!.array)).toEqual([
+            ...kit.box.index!.array,
+            ...Array.from({ length: arch.getAttribute('position').count }, (_, i) => offset + i),
+        ])
+        expect(merged.hasAttribute('color')).toBe(false)
+        expected.forEach(g => g.dispose())
+        arch.dispose(); owner.dispose(); kit.destroy()
+    })
+
     it('色の違う木材を一括描画し、遠景で金具だけを外し、戻すと結合した形を再利用する', () => {
         const kit = makeKit(), owner = createResources()
         const statics = new THREE.Group(), root = new THREE.Group()

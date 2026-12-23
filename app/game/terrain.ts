@@ -72,8 +72,7 @@ export function getSlopeRouteMultiplier(rise: number, run: number): number {
 }
 
 /** グリッドタイルの移動コストを返す（速度倍率の逆数）*/
-export function getTileCost(mapGrid: number[][], gx: number, gy: number, mobility: Mobility = 'foot'): number {
-    const tile = getPlayableTile(mapGrid, gx, gy)
+export function getTileCost(mapGrid: number[][], gx: number, gy: number, mobility: Mobility = 'foot', tile = getPlayableTile(mapGrid, gx, gy)): number {
     if (tile === TILE.WATER) return deepWater(mapGrid) ? Infinity : 1 / WATER_SPEED[mobility] // 川（歩いて渡る。深い川は渡れない）
     if (tile === TILE.WALL) return Infinity // 砦の柵・櫓
     if (tile === TILE.MARSH || tile === TILE.REEDS || tile === TILE.REEDS_DENSE) return 1 / MARSH_SPEED[mobility] // 沼・葦原

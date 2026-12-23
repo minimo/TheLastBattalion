@@ -13,7 +13,7 @@ export function createRenderProfile(renderer: WebGLRenderer) {
     const timer = gl.getExtension('EXT_disjoint_timer_query_webgl2')
     const pending: WebGLQuery[] = []
     let active: WebGLQuery | null = null
-    let last = 0, recording = false
+    let last: number | undefined, recording = false
     const samples = () => ({
         frameMs: [] as number[], cpuMs: [] as number[], simulationMs: [] as number[],
         labelsMs: [] as number[], armyMs: [] as number[],
@@ -37,17 +37,26 @@ export function createRenderProfile(renderer: WebGLRenderer) {
         start() {
             discard()
             data = samples()
-            last = 0
+            last = undefined
             recording = true
         },
-        stop() {
+        stop(options?: { frames?: boolean }) {
             recording = false
             read()
             discard()
             const elapsed = data.frameMs.reduce((sum, ms) => sum + ms, 0)
             return {
+                // 開始時刻の差は直前フレームに対応する。最後のフレームには次の開始時刻がない。
+                ...(options?.frames ? {
+                    frames: data.cpuMs.map((cpuMs, i) => ({
+                        cpuMs, nextFrameMs: data.frameMs[i] ?? null, simulationMs: data.simulationMs[i],
+                        labelsMs: data.labelsMs[i], armyMs: data.armyMs[i], submitMs: data.submitMs[i],
+                        drawCalls: data.drawCalls[i], triangles: data.triangles[i],
+                    })),
+                } : {}),
                 fps: elapsed ? 1000 * data.frameMs.length / elapsed : null,
                 ...Object.fromEntries(Object.entries(data).map(([key, values]) => [key, distribution(values)])),
+                gpuMeanMs: data.gpuMs.length ? data.gpuMs.reduce((sum, ms) => sum + ms, 0) / data.gpuMs.length : null,
                 gpuTimerSupported: !!timer,
                 heapBytes: (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize ?? null,
                 ...renderer.info.memory, programs: renderer.info.programs?.length,
@@ -59,10 +68,13 @@ export function createRenderProfile(renderer: WebGLRenderer) {
         api,
         begin(now: number) {
             if (!recording) return
-            if (last) data.frameMs.push(now - last)
+            if (last !== undefined) data.frameMs.push(now - last)
             last = now
             read()
-            if (timer && data.frameMs.length % 4 === 0 && pending.length < 8) {
+            // Sample both halves of alternating shadow passes at the same
+            // average query rate (frames 0, 5, 8, 13, ...).
+            const phase = data.frameMs.length % 8
+            if (timer && (phase === 0 || phase === 5) && pending.length < 8) {
                 active = gl.createQuery()
                 if (active) gl.beginQuery(timer.TIME_ELAPSED_EXT, active)
             }

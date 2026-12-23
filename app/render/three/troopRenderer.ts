@@ -25,6 +25,9 @@ class TroopStream {
     readonly buffer: THREE.InstancedInterleavedBuffer
     private first = Infinity
     private last = 0
+    // Skip gaps of at least 1 KiB, with at most four uploads per stream.
+    private gaps = new Uint32Array(6)
+    private gapCount = 0
 
     constructor(capacity: number, stride: number) {
         this.array = new Float32Array(capacity * stride)
@@ -32,20 +35,33 @@ class TroopStream {
     }
 
     mark(i: number) {
+        if (this.last && i - this.last >= 256 && this.gapCount < this.gaps.length) {
+            this.gaps[this.gapCount++] = this.last
+            this.gaps[this.gapCount++] = i
+        }
         this.first = Math.min(this.first, i)
         this.last = i + this.buffer.stride
     }
 
     finish() {
         if (!this.last) return 0
-        const bytes = (this.last - this.first) * Float32Array.BYTES_PER_ELEMENT
-        // A shadow-only batch can skip a draw. Retain any unconsumed span.
-        for (const range of this.buffer.updateRanges) {
-            this.first = Math.min(this.first, range.start)
-            this.last = Math.max(this.last, range.start + range.count)
+        // A skipped shadow pass may leave pending edits inside a gap. Cover the union then.
+        if (this.buffer.updateRanges.length) {
+            for (const range of this.buffer.updateRanges) {
+                this.first = Math.min(this.first, range.start)
+                this.last = Math.max(this.last, range.start + range.count)
+            }
+            this.buffer.clearUpdateRanges()
+            this.gapCount = 0
         }
-        this.buffer.clearUpdateRanges()
-        this.buffer.addUpdateRange(this.first, this.last - this.first)
+        let start = this.first, bytes = 0
+        for (let i = 0; i <= this.gapCount; i += 2) {
+            const end = i === this.gapCount ? this.last : this.gaps[i]!
+            this.buffer.addUpdateRange(start, end - start)
+            bytes += (end - start) * Float32Array.BYTES_PER_ELEMENT
+            if (i < this.gapCount) start = this.gaps[i + 1]!
+        }
+        this.gapCount = 0
         this.buffer.needsUpdate = true
         this.first = Infinity
         this.last = 0
@@ -120,6 +136,8 @@ function createBatch(
         for (const key in source.attributes) geometry.deleteAttribute(key)
         geometry.dispose()
     }
+    // Each slot retains the angle that produced its two Float32 components.
+    let angles = new Float64Array(root.buffer.count).fill(NaN)
     // Adjacent soldiers in a formation often share exactly the same heading.
     let heading = NaN,
         c = 0,
@@ -132,6 +150,9 @@ function createBatch(
             if (only) shadowOnly++
             if (count === root.buffer.count) {
                 const next = create(root.buffer.count * 2)
+                const previous = angles
+                angles = new Float64Array(next.root.buffer.count).fill(NaN)
+                angles.set(previous)
                 next.root.copyPrefix(root)
                 if (split) next.pose.copyPrefix(pose)
                 release()
@@ -139,7 +160,8 @@ function createBatch(
                 root = next.root
                 pose = next.pose
             }
-            const i = count++ * stride,
+            const slot = count++
+            const i = slot * stride,
                 j = i + poseOffset
             const p = root.array,
                 q = pose.array
@@ -154,16 +176,22 @@ function createBatch(
                 root.mark(i)
             }
             const secondary = packPose(seed, motion.incline)
-            if (heading !== s.heading) {
-                heading = s.heading
-                c = Math.fround(Math.cos(heading))
-                sn = Math.fround(Math.sin(heading))
-            }
-            if (q[j] !== c || q[j + 1] !== secondary || q[j + 2] !== motion.blend || q[j + 3] !== sn) {
+            let changed = false
+            if (angles[slot] !== s.heading) {
+                angles[slot] = s.heading
+                if (heading !== s.heading) {
+                    heading = s.heading
+                    c = Math.fround(Math.cos(heading))
+                    sn = Math.fround(Math.sin(heading))
+                }
+                changed = q[j] !== c || q[j + 3] !== sn
                 q[j] = c
-                q[j + 1] = secondary
-                q[j + 2] = motion.blend
                 q[j + 3] = sn
+            }
+            const blend = Math.fround(motion.blend)
+            if (changed || q[j + 1] !== secondary || q[j + 2] !== blend) {
+                q[j + 1] = secondary
+                q[j + 2] = blend
                 pose.mark(i)
             }
         },

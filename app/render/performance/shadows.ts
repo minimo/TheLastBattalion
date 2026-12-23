@@ -1,25 +1,28 @@
 import * as THREE from 'three'
 
-/** Reuse the depth map if only the distant camp pennants are moving.
- * Their visible cloth still animates every frame. Never defer the last
- * update after an army or arrow leaves the shadow map. */
+/** Reuse only the depth pass. A distant army can skip one refresh, but
+ * flush a deferred pose even if the troops stop on the next frame. */
 export function createShadowSchedule() {
     const view = new THREE.Matrix4(), projection = new THREE.Matrix4(), target = new THREE.Vector3(), light = new THREE.Vector3()
     let previousBattle: object | undefined, previousStatus = '', previousReveal = false
-    let lastTime = -Infinity, previousCount = 0
+    let lastTime = -Infinity, previousCount = 0, deferred = false
     return {
         invalidate() { previousBattle = undefined },
         update(camera: THREE.Camera, sun: THREE.DirectionalLight, battle: object, status: string,
-            time: number, reveal: boolean, sitesChanged: boolean, casters: number, shadowChanged: boolean) {
+            time: number, reveal: boolean, sitesChanged: boolean, casters: number, shadowChanged: boolean, overview = false) {
             const moved = previousBattle !== battle || !projection.equals(camera.projectionMatrix)
                 || !target.equals(sun.target.position) || !light.equals(sun.position)
                 || view.elements.some((v, i) => Math.abs(v - camera.matrixWorld.elements[i]!) > 1e-8)
-            // Only actual caster changes invalidate a stationary army. Distant
-            // pennants keep their existing cadence while the simulation runs.
             const dynamic = status !== 'paused' && status !== 'playing'
+            const elapsed = time - lastTime
+            // Never defer fast motion, a clock jump, or an invalidation. At normal
+            // speed the skipped pose is at most 1/60 animation second old.
+            const delayPose = overview && status === 'playing' && elapsed > 0 && elapsed <= 1 / 60
+            const pennantInterval = overview && !casters ? .15 : .05
             const refresh = moved || sitesChanged || status !== previousStatus || previousReveal !== reveal
-                || dynamic || shadowChanged || casters !== previousCount || sun.shadow.needsUpdate
-                || (status !== 'paused' && (time - lastTime >= .05 || time < lastTime))
+                || dynamic || deferred || (shadowChanged && !delayPose) || casters !== previousCount || sun.shadow.needsUpdate
+                || (status !== 'paused' && (elapsed >= pennantInterval || elapsed < 0))
+            deferred = !refresh && shadowChanged
             sun.shadow.autoUpdate = refresh
             if (refresh) {
                 previousBattle = battle; previousStatus = status; previousReveal = reveal

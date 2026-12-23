@@ -39,6 +39,22 @@ describe('描画計測', () => {
         })
         expect(gl.createQuery).not.toHaveBeenCalled()
     })
+    it('詳細を指定したときだけ各フレームと次回開始までの間隔を対応付ける', () => {
+        const { profile, frame } = harness(false)
+        profile.api.start()
+        frame(0)
+        profile.begin(18)
+        profile.end({ frameCpuMs: 42, simulationMs: 36, labelsMs: 1, armyMs: 3, renderSubmitMs: 2 })
+        frame(68)
+        expect(profile.api.stop({ frames: true }).frames).toMatchObject([
+            { cpuMs: 3, nextFrameMs: 18 },
+            { cpuMs: 42, simulationMs: 36, nextFrameMs: 50 },
+            { cpuMs: 3, nextFrameMs: null },
+        ])
+        profile.api.start()
+        frame(90)
+        expect(profile.api.stop()).not.toHaveProperty('frames')
+    })
     it('無効な計測を破棄し、結果が返った分だけミリ秒に直す', () => {
         const { profile, frame, gl } = harness(true)
         profile.api.start()
@@ -47,6 +63,17 @@ describe('描画計測', () => {
         frame(20); frame(30); frame(40); frame(50); frame(60)
         expect(profile.api.stop()).toMatchObject({ gpuMs: { median: 4.5, count: 1 } })
         expect(gl.deleteQuery).toHaveBeenCalledTimes(2)
+    })
+    it('隔フレームで更新する影の両方のフレームを計測に含める', () => {
+        const { profile, frame, gl } = harness(true)
+        profile.api.start()
+        const sampled: number[] = []
+        for (let i = 0; i < 16; i++) {
+            frame(10 + i)
+            if (gl.createQuery.mock.calls.length > sampled.length) sampled.push(i)
+        }
+        expect(sampled).toEqual([0, 5, 8, 13])
+        expect(profile.api.stop()).toMatchObject({ gpuMeanMs: 4.5, gpuMs: { count: 4 } })
     })
     it('結果が届かない場合はキューの上限を守り、再計測時に解放する', () => {
         const { profile, frame, gl } = harness(true)

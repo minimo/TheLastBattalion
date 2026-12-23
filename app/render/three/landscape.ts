@@ -93,7 +93,7 @@ export function createLandscape(grid: number[][], field: Heightfield, foundation
         return h
     }
     const heightAt = shape ? (x: number, y: number) => shape(x, y, baseHeightAt(x, y)) : baseHeightAt
-    return { noise, inside, distanceOutside, heightAt,
+    return { field, noise, inside, distanceOutside, heightAt,
         surfaceAt: (x: number, y: number) => inside(x, y)
             ? shape ? Math.max(0, shape(x, y, field.surfaceAt(x, y))) : field.surfaceAt(x, y)
             : Math.max(0, heightAt(x, y)),

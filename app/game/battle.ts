@@ -1,3 +1,4 @@
+import { leashOf, scanTargets } from './targeting'
 import { TILE, TILE_PX, TILE_VARIANT } from './constants'
 import { DIMENSIONS, m } from './dimensions'
 import { getTimeDecayMultiplier, getTimeSpeedMultiplier } from './daynight'
@@ -1786,6 +1787,27 @@ function nearestAssault(fort: Home, from: Point) {
     return best
 }
 
+/** 両軍の隊長が突撃時に使う目標を、徒歩・騎乗ごとに一つずつ先読みする。 */
+export function prepareAssaultRoutes(battle: Battle) {
+    const tasks = new Map<string, { goal: string; from: Point; mobility: ReturnType<typeof mobilityOf> }>()
+    for (const squad of battle.squads) {
+        const leader = leaderOf(battle, squad)
+        if (!leader) continue
+        const target = battle.homes[enemyOf(squad.owner)]
+        const mobility = mobilityOf(squad.type)
+        const key = squad.owner + mobility
+        if (tasks.has(key)) continue
+        const goal = fortGoalKey(target.owner, nearestAssault(target, leader))
+        tasks.set(key, { goal, from: { x: leader.x, y: leader.y }, mobility })
+    }
+    const queue = [...tasks.values()]
+    return () => {
+        const task = queue[0]
+        if (task && battle.paths.prepare(task.goal, task.from, task.mobility, 1024)) queue.shift()
+        return !queue.length
+    }
+}
+
 /** 部隊の位置（隊長の幟の位置。隊長がいなければ兵の重心）。ラベルと指示の矢印はここから出す。 */
 export function squadPosition(battle: Battle, squad: Squad): Point {
     return leaderOf(battle, squad) ?? squad.center
@@ -1864,8 +1886,6 @@ function waitsForSquad(battle: Battle, s: Soldier, squad: Squad, dt: number) {
     return waited < COHESION.waitLimit
 }
 
-const leashOf = (s: Soldier) => s.type === 'archer' ? UNIT_STATS[s.owner].archer.range + 5 : LEASH[s.type]
-
 /**
  * 兵が狙う建設物: 壊す指示の建設物が視界にあればそれを、なければ行く手をふさぐ目の前の敵の柵（完成したもの）。
  * 持ち場がある兵は、持ち場の近くの柵だけを相手にする。
@@ -1890,7 +1910,7 @@ function constructionTarget(battle: Battle, s: Soldier, squad: Squad, slot: Poin
 }
 
 /** 各兵士が独立して周囲を見て、狙う敵・守るか退くかを決める。持ち場があれば、その近くの敵だけを相手にする。goal は今歩いて向かう先。 */
-function think(battle: Battle, s: Soldier, squad: Squad, slot: Point | undefined, goal = slot) {
+function think(battle: Battle, s: Soldier, squad: Squad, slot: Point | undefined, maxShift: number, goal = slot) {
     if (s.regroup) {
         const leader = leaderOf(battle, squad)
         if (leader) s.routeDirect = isClearLine(battle, s.x, s.y, leader.x, leader.y)
@@ -1900,48 +1920,13 @@ function think(battle: Battle, s: Soldier, squad: Squad, slot: Point | undefined
     if (squad.order === 'retreat' || squad.order === 'resupply') { s.targetId = -1; s.constructionId = -1; return }
     // 矢のない弓兵は射撃できないので、敵を狙わない。
     if (s.type === 'archer' && s.arrows <= 0) { s.targetId = -1; s.constructionId = -1; return }
-    const stats = UNIT_STATS[s.owner][s.type]
-    // 攻撃力のない兵（偵察兵）は敵も建設物も狙わない（周りの敵の数は士気のために数える）。
-    const harmless = stats.attack <= 0
-    const leash = leashOf(s)
-    // 攻撃・破壊を指示された相手は遠くからでも見つけて向かう。
-    const sight = squad.order === 'attack' || squad.order === 'demolish' ? stats.sight * 1.6 : stats.sight
     // 隊長以外の兵は、隊長から離れすぎずに戦える敵だけを相手にする。
     const leader = s.id === squad.leaderId ? undefined : leaderOf(battle, squad)
     // 弓兵はその場から射るので、射程の分だけ遠くの敵まで狙える。
-    const reach = cohesionRadius(squad) * .85 + (s.type === 'archer' ? stats.range : 0)
-    let best: Soldier | undefined
-    let bestScore = Infinity
-    let allies = 0, enemies = 0, ex = 0, ey = 0
-    const sight2 = sight * sight
-    // 味方の人数を使うのは逃走・脱走の判定だけ。発生し得ない兵は敵だけを探す。
-    const canFlee = s.state !== 'flee' && s.id !== squad.leaderId && s.hp < s.maxHp * .35
-    const canDesert = s.owner === 'cpu' && s.id !== squad.leaderId && s.hp < s.maxHp * DESERTION.hpBelow
-        && squad.count < squad.size * DESERTION.squadBelow && DESERTION.types.includes(s.type)
-    const count = battle.hash.collectNear(s.x, s.y, sight, nearToThink, canFlee || canDesert ? undefined : enemyOf(s.owner))
-    for (let k = 0; k < count; k++) {
-        const o = nearToThink[k]!
-        if (o === s) continue
-        const dx = o.x - s.x, dy = o.y - s.y, d2 = dx * dx + dy * dy
-        if (d2 > sight2) continue
-        // 逃げ出した兵は味方に数えない。
-        if (o.owner === s.owner) { if (!o.desertion) allies++; continue }
-        // 視界の外の敵は、いないのと同じ。
-        if (o.spottedUntil <= battle.time) continue
-        enemies++; ex += o.x; ey += o.y
-        if (harmless) continue
-        const isOrderedTarget = squad.order === 'attack' && o.squadId === squad.targetSquadId
-        if (!isOrderedTarget && d2 > stats.sight * stats.sight) continue
-        if (slot && Math.hypot(o.x - slot.x, o.y - slot.y) > leash) continue
-        if (leader && Math.hypot(o.x - leader.x, o.y - leader.y) > reach) continue
-        let score = Math.sqrt(d2)
-        // 騎兵は弓兵を、弓兵は迫る騎兵を優先する。今の標的は少し優先して目移りを抑える。
-        if (s.type === 'cavalry' && o.type === 'archer') score *= .6
-        if (s.type === 'archer' && o.type === 'cavalry') score *= .8
-        if (o.id === s.targetId) score *= .8
-        if (isOrderedTarget) score *= .5
-        if (score < bestScore) { bestScore = score; best = o }
-    }
+    const reach = cohesionRadius(squad) * .85 + (s.type === 'archer' ? UNIT_STATS[s.owner].archer.range : 0)
+    const scan = scanTargets(battle, s, squad, slot, leader, reach, maxShift)
+    const { harmless, sight, canFlee, canDesert, allies, enemies, ex, ey } = scan
+    let { best, bestScore } = scan
     // 突撃中の兵は、自陣への侵入者がいれば引き返して守る。
     if (!best && !harmless && squad.order === 'charge') {
         const home = battle.homes[s.owner]
@@ -2096,7 +2081,7 @@ function attackConstruction(battle: Battle, s: Soldier, site: Construction, poin
 /** 放物線の頂点の高さに合わせた打ち上げ角。 */
 const launchPitch = (distance: number) => Math.atan2(4 * (ARROW_ARC.base + distance * ARROW_ARC.perDistance), Math.max(1, distance))
 
-function updateSoldier(battle: Battle, s: Soldier, dt: number) {
+function updateSoldier(battle: Battle, s: Soldier, dt: number, maxShift: number) {
     if (s.type === 'engineer' && s.swing <= dt) s.task = undefined
     if (s.crowding && s.swing <= dt) s.crowding = 0
     if (s.desertion) { updateDeserter(battle, s, dt); return }
@@ -2115,7 +2100,7 @@ function updateSoldier(battle: Battle, s: Soldier, dt: number) {
     s.moving = false
     if (s.thinkTimer <= 0) {
         s.slip = isCutOff(battle, s, squad)
-        think(battle, s, squad, slot, escort ?? slot)
+        think(battle, s, squad, slot, maxShift, escort ?? slot)
         s.thinkTimer = (.22 + battle.random() * .3) / s.courage
         if (s.desertion) return
     }
@@ -2292,24 +2277,30 @@ function work(battle: Battle, s: Soldier, squad: Squad) {
  * 槍兵は味方とは押し合わずにすり抜けさせ、敵は槍の間合いの外へ押し返して通さない（槍兵は押されない）。
  */
 /** 近くの兵を取り出しておく配列（兵ごとに作り直さず使い回す）。 */
-const nearToSeparate: Soldier[] = [], nearToThink: Soldier[] = []
+const nearToSeparate: Soldier[] = []
 /** いちばん大きい兵の体の半径。 */
 const LARGEST_RADIUS = Math.max(...Object.values(UNIT_STATS).flatMap(army => Object.values(army).map(unit => unit.radius)))
+const CONTACT_REACH = Math.max(LARGEST_RADIUS, ...Object.values(UNIT_STATS).map(army => army.pikeman.radius + PIKEMAN.wallMargin))
 
 function separate(battle: Battle, s: Soldier) {
     const r = UNIT_STATS[s.owner][s.type].radius
-    const count = battle.hash.collectContacts(s, r + 3.5 + PIKEMAN.wallMargin, r + LARGEST_RADIUS + PIKEMAN.wallMargin, nearToSeparate)
-    if (!count) return
-    const leaderId = battle.squadById.get(s.squadId)?.leaderId
     // 攻撃開始のフレームも対象にし、振り抜き中に振り幅が変わるのを防ぐ。
     const braced = s.state === 'fight' && !s.moving && (!s.swing || s.swing === .45) &&
         (s.type === 'infantry' || s.type === 'pikeman' || s.type === 'cavalry')
+    // 混雑で振り幅を変える兵は従来の範囲を保つ。それ以外は槍の間合いを含む最大接触距離まででよい。
+    // セルの探索範囲は移動前の配置に基づくため変えない。
+    const reach = braced ? r + LARGEST_RADIUS + PIKEMAN.wallMargin : r + CONTACT_REACH
+    // 槍兵は味方をすり抜ける。攻撃の振り幅を決めるときだけ味方も調べる。
+    const opponents = !braced && s.type === 'pikeman' ? enemyOf(s.owner) : undefined
+    const count = battle.hash.collectContacts(s, r + 3.5 + PIKEMAN.wallMargin, reach, nearToSeparate, opponents)
+    if (!count) return
+    const leaderId = battle.squadById.get(s.squadId)?.leaderId
     let px = 0, py = 0, wx = 0, wy = 0
     for (let k = 0; k < count; k++) {
         const o = nearToSeparate[k]!
+        const dx = s.x - o.x, dy = s.y - o.y, d2 = dx * dx + dy * dy
         // 押し合い用の候補を再利用する。槍兵同士など、すり抜ける味方も含める。
         if (braced && o.owner === s.owner) {
-            const d2 = (o.x - s.x) ** 2 + (o.y - s.y) ** 2
             if (d2 < 6.25 * r * r) s.crowding = Math.max(s.crowding ?? 0, 1 - d2 / (8 * r * r))
         }
         // 歩いている隊長は自分の部隊の兵には押されない（兵が道を譲る）。押し戻されると部隊ごと進めなくなる。
@@ -2320,7 +2311,6 @@ function separate(battle: Battle, s: Soldier) {
         if (pike && s.type === 'pikeman' && o.type !== 'pikeman') continue
         const wall = pike && o.type === 'pikeman' && s.type !== 'pikeman'
         const min = r + UNIT_STATS[o.owner][o.type].radius + (wall ? PIKEMAN.wallMargin : 0)
-        const dx = s.x - o.x, dy = s.y - o.y, d2 = dx * dx + dy * dy
         if (d2 >= min * min) continue
         const d = Math.sqrt(d2) || .01
         if (wall) {
@@ -2344,7 +2334,7 @@ function separate(battle: Battle, s: Soldier) {
     const len = Math.hypot(px, py)
     if (len > limit) { px *= limit / len; py *= limit / len }
     // 味方との押し合いで、敵の槍兵の間合いの中へは押し込まれない。
-    const wallLength = Math.hypot(wx, wy)
+    const wallLength = wx || wy ? Math.hypot(wx, wy) : 0
     if (wallLength) {
         const along = (px * wx + py * wy) / wallLength
         if (along < 0) { px -= wx / wallLength * along; py -= wy / wallLength * along }
@@ -2778,7 +2768,7 @@ export function updateBattle(battle: Battle, dt: number) {
     battle.time += dt
     battle.dayTime = (battle.dayTime + dt * DAY_MINUTES_PER_SECOND) % 1440
     updateWeather(battle.weather, battle.time, dt)
-    battle.hash.rebuild(battle.soldiers)
+    battle.hash.rebuild(battle.soldiers, true)
     updateVision(battle, dt)
     battle.paths.process(PATH_BUDGET_PER_TICK)
     for (const site of battle.constructions) { site.workers = 0; site.occupiers = 0 }
@@ -2792,12 +2782,17 @@ export function updateBattle(battle: Battle, dt: number) {
         const enemyFort = fortOf(battle, enemyOf(s.owner))
         if (enemyFort && s.spottedUntil > battle.time && Math.hypot(s.x - enemyFort.x, s.y - enemyFort.y) < fortVicinityOf(enemyFort.kind)) battle.intruders[enemyFort.owner].push(s)
     }
-    for (const s of battle.soldiers) {
+    // 索敵グリッドを作った時点からの、各軸で最大の移動量。押し合いと隊列の補正も含む。
+    let maxShift = 0
+    for (let i = 0; i < battle.soldiers.length; i++) {
+        const s = battle.soldiers[i]!
         if (s.state === 'dead') continue
         const x = s.x, y = s.y
-        updateSoldier(battle, s, dt)
+        updateSoldier(battle, s, dt, maxShift)
         separate(battle, s)
         holdTether(battle, s, x, y, dt)
+        battle.hash.updatePosition(i, s)
+        maxShift = Math.max(maxShift, Math.abs(s.x - x), Math.abs(s.y - y))
         // 速度はなめらかにならして持つ（押し合いの小刻みな動きで予測がぶれないように）。
         if (dt > 0) { s.vx += ((s.x - x) / dt - s.vx) * .3; s.vy += ((s.y - y) / dt - s.vy) * .3 }
         s.gait += Math.hypot(s.vx, s.vy) * dt

@@ -92,6 +92,8 @@ function limitGrade(heights: Float32Array, size: number, maxGrade: number) {
     }
 }
 
+export const HEIGHTFIELD_SIZE = Math.round((MAP_MAX - MAP_MIN) / MESH_STEP) + 1
+
 /** Rendering-only elevation. Never modifies the map or movement costs. */
 export function createHeightfield(grid: number[][], bases: Base[], mapType: MapType = mapTypeOf(grid)) {
     const noise = createNoise2D(createMulberry32(hashString(JSON.stringify(grid))))
@@ -174,12 +176,12 @@ export function createHeightfield(grid: number[][], bases: Base[], mapType: MapT
         return bank + (height - bank) * riverBlend
     }
     const foundations = bases.map(base => ({ x: base.x, y: base.y, height: Math.max(5, raw(base.x, base.y)), radius: getFortGroundRadius(base) }))
-    const size = Math.round((MAP_MAX - MAP_MIN) / MESH_STEP) + 1
+    const size = HEIGHTFIELD_SIZE
     const heights = new Float32Array(size * size)
     for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) {
         const x = MAP_MIN + i * MESH_STEP, y = MAP_MIN + j * MESH_STEP
         let h = raw(x, y)
-        if (tileAt(x, y) !== TILE.WATER && tileAt(x, y) !== TILE.BRIDGE) {
+        if (foundations.length && tileAt(x, y) !== TILE.WATER && tileAt(x, y) !== TILE.BRIDGE) {
             for (const base of foundations) {
                 const blend = Math.max(0, Math.min(1, (base.radius + 20 - Math.hypot(x - base.x, y - base.y)) / 20))
                 h += (base.height - h) * blend

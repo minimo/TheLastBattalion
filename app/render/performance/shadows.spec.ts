@@ -8,9 +8,9 @@ describe('shadow updates', () => {
         const camera = new THREE.PerspectiveCamera(50, 1, 1, 5000)
         const sun = new THREE.DirectionalLight()
         const battle = {}
-        const frame = (time: number, casters = 0, status = 'playing', changed = false, shadowChanged = false) => {
+        const frame = (time: number, casters = 0, status = 'playing', changed = false, shadowChanged = false, overview = false) => {
             camera.updateMatrixWorld()
-            schedule.update(camera, sun, battle, status, time, false, changed, casters, shadowChanged)
+            schedule.update(camera, sun, battle, status, time, false, changed, casters, shadowChanged, overview)
             return sun.shadow.autoUpdate
         }
         return { schedule, camera, sun, frame }
@@ -47,6 +47,37 @@ describe('shadow updates', () => {
         expect(frame(.05, 499)).toBe(true)
         expect(frame(.06, 499)).toBe(false)
         expect(frame(.11, 499)).toBe(true)
+    })
+    it('defers at most one distant pose and flushes the last movement even if the army stops', () => {
+        const { frame } = setup()
+        const march = (t: number, moving = true) => frame(t, 1000, 'playing', false, moving, true)
+        expect(march(0)).toBe(true)
+        expect(march(.008)).toBe(false)
+        expect(march(.016)).toBe(true)
+        expect(march(.024)).toBe(false)
+        expect(march(.032, false)).toBe(true)
+        expect(march(.04, false)).toBe(false)
+        expect(march(.06)).toBe(true)
+        expect(march(.055)).toBe(true)
+    })
+    it('keeps overview camera, count, construction, pause and quality changes immediate', () => {
+        const { frame, camera } = setup()
+        frame(0, 1000)
+        camera.position.x++
+        expect(frame(.001, 1000, 'playing', false, true, true)).toBe(true)
+        expect(frame(.002, 999, 'playing', false, true, true)).toBe(true)
+        expect(frame(.003, 999, 'playing', true, true, true)).toBe(true)
+        expect(frame(.004, 999, 'playing', false, true, false)).toBe(true)
+        expect(frame(.005, 999, 'playing', false, true, true)).toBe(false)
+        expect(frame(.005, 999, 'paused', false, false, true)).toBe(true)
+        expect(frame(.005, 0, 'paused', false, false, true)).toBe(true)
+    })
+    it('only slows the distant pennant pass in overviews without casters', () => {
+        const { frame } = setup()
+        frame(0)
+        expect(frame(.06, 0, 'playing', false, false, true)).toBe(false)
+        expect(frame(.15, 0, 'playing', false, false, true)).toBe(true)
+        expect(frame(.21)).toBe(true)
     })
     it('invalidates on camera, shadow origin, map and quality changes', () => {
         const { schedule, camera, sun, frame } = setup()

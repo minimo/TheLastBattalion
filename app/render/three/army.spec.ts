@@ -210,6 +210,27 @@ describe('army visibility and skeletal streams', () => {
         expect(r.stats.dirtyPoseBytes).toBe(0)
         expect(r.stats.shadowChanged).toBe(false)
     })
+    it('skips unchanged poses between distant pivots and preserves an unsubmitted middle edit', () => {
+        const r = renderer(), v = view()
+        v.camera.position.set(0, 5, 600)
+        v.camera.lookAt(0, 5, 0)
+        const list = Array.from({ length: 260 }, (_, i) => soldier(i + 1, { x: i % 30, heading: 0.3 }))
+        const draw = () => update(r, list, { view: v })
+        draw()
+        const pose = bodies(r)[0]!.geometry.getAttribute('guardPose') as THREE.InterleavedBufferAttribute
+        pose.data.clearUpdateRanges()
+        list[0]!.heading = 1
+        list[259]!.heading = 2
+        draw()
+        expect(pose.data.updateRanges).toEqual([{ start: 0, count: 4 }, { start: 259 * 4, count: 4 }])
+        expect(r.stats.dirtyPoseBytes).toBe(32)
+        list[128]!.heading = 3
+        draw()
+        expect(pose.data.updateRanges).toEqual([{ start: 0, count: 260 * 4 }])
+        expect(pose.getX(128)).toBeCloseTo(Math.cos(3))
+        expect(pose.getW(259)).toBeCloseTo(Math.sin(2))
+        r.destroy()
+    })
     it('updates elevated shots at range even if the primary frame stays fixed', () => {
         const r = renderer(),
             v = view()

@@ -235,3 +235,90 @@ describe('密集した森の描画量', () => {
         forest.destroy()
     })
 })
+
+describe('静止した全景の樹木', () => {
+    const row = Array.from({ length: 100 }, (_, i) => ({
+        x: i % 10 * 320 + 64, z: Math.floor(i / 10) * 320 + 64, h: 0, scale: 1,
+    }))
+    function overhead(size: number) {
+        const camera = new THREE.OrthographicCamera(-size, size, size, -size, 1, 5000)
+        camera.position.set(1504, 2000, 1504)
+        camera.up.set(0, 0, -1)
+        camera.lookAt(1504, 0, 1504)
+        camera.updateMatrixWorld()
+        return camera
+    }
+    const sun = new THREE.Vector3(-216, 750, -216)
+    const light = frustum(overhead(480))
+    const visible = (group: THREE.Group) => {
+        const result: THREE.InstancedMesh[] = []
+        group.traverseVisible(mesh => { if (mesh instanceof THREE.InstancedMesh) result.push(mesh) })
+        return result
+    }
+    function instances(meshes: THREE.InstancedMesh[], shadow = false) {
+        const entries: string[] = []
+        for (const mesh of meshes) {
+            if (shadow && (!mesh.castShadow || (mesh.frustumCulled && !light.intersectsObject(mesh)))) continue
+            const count = mesh.count
+            if (shadow) Reflect.apply(mesh.onBeforeShadow, mesh, [])
+            const size = Math.min(mesh.geometry.index!.count, mesh.geometry.drawRange.count)
+            for (let i = 0; i < mesh.count; i++) {
+                const matrix = new THREE.Matrix4(), color = new THREE.Color()
+                mesh.getMatrixAt(i, matrix)
+                if (mesh.instanceColor) mesh.getColorAt(i, color)
+                if (matrix.determinant()) entries.push([mesh.geometry.id, size, ...matrix.elements, ...color.toArray()].join(','))
+            }
+            if (shadow) Reflect.apply(mesh.onAfterShadow, mesh, [])
+            expect(mesh.count).toBe(count)
+            expect(mesh.geometry.drawRange.count).toBe(Infinity)
+        }
+        return entries.sort()
+    }
+    it.each([...styles, 'pine'] as const)('%s の配置・色・影を保ち、伐採、再生、移動、破棄に追従する', style => {
+        const forest = createForest(row, kit, {
+            style: style === 'pine' ? 'woodland' : style, outsideCount: 0, pineRatio: style === 'pine' ? 1 : 0,
+        })
+        const camera = overhead(1800)
+        forest.update(camera.position)
+        forest.cull!(camera, sun)
+        const original = visible(forest.group)
+        const before = instances(original), shadows = instances(original, true)
+        expect(before.length).toBe(row.length * 2)
+        expect(shadows.length).toBeGreaterThan(0)
+        expect(shadows.length).toBeLessThan(row.length)
+        forest.cull!(camera, sun, light)
+        const packed = visible(forest.group)
+        expect(packed.length).toBeLessThan(original.length)
+        expect(packed.filter(mesh => !mesh.frustumCulled)).toHaveLength(2)
+        expect(instances(packed, true)).toEqual(shadows)
+        expect(instances(packed)).toEqual(before)
+
+        forest.fell([{ gx: 4, gy: 4 }])
+        expect(instances(visible(forest.group))).toHaveLength(before.length - 2)
+        forest.cull!(camera, sun, light)
+        expect(instances(visible(forest.group))).toHaveLength(before.length - 2)
+        forest.regrow()
+        expect(instances(visible(forest.group))).toEqual(before)
+        forest.cull!(camera, sun, light)
+        forest.cull!(camera, sun)
+        expect(visible(forest.group)).toHaveLength(original.length)
+        forest.update(new THREE.Vector3(64, 40, 64))
+        expect(visible(forest.group).every(mesh => mesh.frustumCulled)).toBe(true)
+        const release = packed.filter(mesh => !mesh.frustumCulled).map(mesh => vi.spyOn(mesh, 'dispose'))
+        forest.destroy()
+        for (const spy of release) expect(spy).toHaveBeenCalledTimes(1)
+    })
+
+    it('画面端の区画では画面内の木を残し、影にも映らない木を外す', () => {
+        // Both trees occupy the same 320-unit chunk, only the first intersects the picture.
+        const forest = start('broadleaf', [...row, { x: 3180, z: 64, h: 0, scale: 1 }])
+        const camera = overhead(1500)
+        forest.update(camera.position)
+        forest.cull!(camera, sun)
+        forest.cull!(camera, sun, light)
+        const packed = visible(forest.group)
+        expect(packed).toHaveLength(2)
+        expect(instances(packed)).toHaveLength(row.length * 2)
+        forest.destroy()
+    })
+})

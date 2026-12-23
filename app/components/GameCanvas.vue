@@ -119,6 +119,7 @@ const curtainSettled = () => new Promise<void>(resolve => {
 const withCurtain = async (change: () => void, message = '') => {
   if (curtainActive.value) return
   curtainActive.value = true
+  if (message === PREPARING) scene?.prepareTerrain()
   curtainMessage.value = message
   // 透明なまま一度描かせてから暗くしないと、トランジションがかからず一瞬で黒くなる。
   await nextTick()

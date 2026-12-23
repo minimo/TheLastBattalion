@@ -1,7 +1,6 @@
 import * as THREE from 'three'
 import { createResources, type Resources } from './resources'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { createSurfaceMaterials } from './materials'
 import { LOD, detailLevel } from '../performance/lod'
 
@@ -12,18 +11,63 @@ export const OCCLUDER_LAYER = 1
 /** これより小さい部材（窓・胸壁・杭など）は隠れ判定に使わない。 */
 const OCCLUDER_MIN_VOLUME = 100
 
-/** 色の違いと部材の下端の陰を頂点に焼く。材質ごとに1回の描画で済む。 */
-function tintBuildingPart(geometry: THREE.BufferGeometry, color: THREE.Color) {
-    const p = geometry.getAttribute('position')
-    const tint = new THREE.Uint16BufferAttribute(new Uint16Array(p.count * 3), 3, true)
-    const { min, max } = geometry.boundingBox!
-    const height = max.y - min.y
-    const shade = .25 * Math.min(1, height / 6)
-    for (let i = 0; i < p.count; i++) {
-        const light = 1 - shade * (max.y - p.getY(i)) / Math.max(.01, height)
-        tint.setXYZ(i, color.r * light, color.g * light, color.b * light)
+const indexCount = (geometry: THREE.BufferGeometry): number =>
+    geometry.index?.count ?? geometry.getAttribute('position').count
+
+/** 箱・円柱・押し出し形状の頂点を、部材ごとに複製せず描画用の配列へ直接変換する。 */
+function mergeParts(parts: THREE.Mesh[], tinted: boolean) {
+    let vertices = 0, indices = 0
+    for (const { geometry } of parts) {
+        vertices += geometry.getAttribute('position').count
+        indices += indexCount(geometry)
     }
-    geometry.setAttribute('color', tint)
+    const positions = new THREE.BufferAttribute(new Float32Array(vertices * 3), 3)
+    const normals = new THREE.BufferAttribute(new Float32Array(vertices * 3), 3)
+    const uvs = new THREE.BufferAttribute(new Float32Array(vertices * 2), 2)
+    const colors = tinted ? new THREE.BufferAttribute(new Uint16Array(vertices * 3), 3, true) : undefined
+    const index = vertices > 65535 ? new Uint32Array(indices) : new Uint16Array(indices)
+    const v = new THREE.Vector3(), normalMatrix = new THREE.Matrix3()
+    let start = 0, cursor = 0
+    for (const { geometry, material, matrix } of parts) {
+        const p = geometry.getAttribute('position'), n = geometry.getAttribute('normal'), uv = geometry.getAttribute('uv')
+        normalMatrix.getNormalMatrix(matrix)
+        let bottom = Infinity, top = -Infinity
+        for (let i = 0; i < p.count; i++) {
+            const j = start + i
+            v.fromBufferAttribute(p, i).applyMatrix4(matrix)
+            positions.setXYZ(j, v.x, v.y, v.z)
+            const y = positions.getY(j)
+            bottom = Math.min(bottom, y)
+            top = Math.max(top, y)
+            v.fromBufferAttribute(n, i).applyNormalMatrix(normalMatrix)
+            normals.setXYZ(j, v.x, v.y, v.z)
+            uvs.setXY(j, uv.getX(i), uv.getY(i))
+        }
+        // 部材ごとの下端の陰は、回転・拡縮後の高さで焼き込む。
+        if (colors && material instanceof THREE.MeshStandardMaterial) {
+            const height = top - bottom, shade = .25 * Math.min(1, height / 6)
+            const color = material.color
+            for (let j = start; j < start + p.count; j++) {
+                const light = 1 - shade * (top - positions.getY(j)) / Math.max(.01, height)
+                colors.setXYZ(j, color.r * light, color.g * light, color.b * light)
+            }
+        }
+        // 箱や円柱の共有頂点はそのままに、押し出し形状などにだけ連番を付ける。
+        const src = geometry.index
+        if (src) {
+            for (let i = 0; i < src.count; i++) index[cursor++] = start + src.getX(i)
+        } else {
+            for (let i = 0; i < p.count; i++) index[cursor++] = start + i
+        }
+        start += p.count
+    }
+    const result = new THREE.BufferGeometry()
+    result.setAttribute('position', positions)
+    result.setAttribute('normal', normals)
+    result.setAttribute('uv', uvs)
+    if (colors) result.setAttribute('color', colors)
+    result.setIndex(new THREE.BufferAttribute(index, 1))
+    return result
 }
 
 export function createModelKit() {
@@ -48,7 +92,7 @@ export function createModelKit() {
     // 結合したメッシュは城全体ほどの大きさになり、レイキャストが全三角形の総当たりになる。
     // そこで大きな部材だけを、描画されない隠れ判定用の形（OCCLUDER_LAYER）として個別に残す。
     const bake = (group: THREE.Group, owner: Resources, building = false) => {
-        const batches = new Map<THREE.Material, { main: THREE.BufferGeometry[]; fine: THREE.BufferGeometry[] }>()
+        const batches = new Map<THREE.Material, { main: THREE.Mesh[]; fine: THREE.Mesh[]; tinted: boolean }>()
         const ranges: { mesh: THREE.Mesh; count: number }[] = []
         const occluders: THREE.Mesh[] = []
         const size = new THREE.Vector3()
@@ -65,29 +109,21 @@ export function createModelKit() {
                 occluder.layers.set(OCCLUDER_LAYER)
                 occluders.push(occluder)
             }
-            const g = child.geometry.clone().applyMatrix4(child.matrix)
-            // 箱や円柱の共有頂点を展開しない。押し出し形状などにだけ連番を付ける。
-            if (!g.index) g.setIndex(Array.from({ length: g.getAttribute('position').count }, (_, i) => i))
-            // Merging requires identical attribute sets.
-            for (const name of Object.keys(g.attributes)) if (!['position', 'normal', 'uv'].includes(name)) g.deleteAttribute(name)
             const mat = building && child.material instanceof THREE.MeshStandardMaterial
                 ? surfaces.buildingMaterial(child.material) : child.material
-            if (mat !== child.material) tintBuildingPart(g, child.material.color)
-            if (!batches.has(mat)) batches.set(mat, { main: [], fine: [] })
+            if (!batches.has(mat)) batches.set(mat, { main: [], fine: [], tinted: mat !== child.material })
             // 旗竿・屋根の支柱と、丸太の上蓋を兼ねる尖端（ConeGeometry）は遠景でも残す。
             const thin = Number(size.x < 1) + Number(size.y < 1) + Number(size.z < 1) >= 2
             const support = child.geometry instanceof THREE.CylinderGeometry
                 && (!(child.geometry instanceof THREE.ConeGeometry) || child.geometry.parameters.openEnded)
             const fine = building && !support && (thin || Math.max(size.x, size.y, size.z) < 2.1)
-            batches.get(mat)![fine ? 'fine' : 'main'].push(g)
+            batches.get(mat)![fine ? 'fine' : 'main'].push(child)
             group.remove(child)
         }
-        batches.forEach(({ main, fine }, mat) => {
-            const parts = main.concat(fine)
-            const geometry = owner.own(mergeGeometries(parts)!)
+        batches.forEach(({ main, fine, tinted }, mat) => {
+            const geometry = owner.own(mergeParts(main.concat(fine), tinted))
             const mesh = part(group, geometry, mat, 0, 0, 0, 1, 1, 1)
-            if (fine.length) ranges.push({ mesh, count: main.reduce((sum, g) => sum + g.index!.count, 0) })
-            parts.forEach(g => g.dispose())
+            if (fine.length) ranges.push({ mesh, count: main.reduce((sum, { geometry }) => sum + indexCount(geometry), 0) })
         })
         if (occluders.length) group.add(...occluders)
         return ranges

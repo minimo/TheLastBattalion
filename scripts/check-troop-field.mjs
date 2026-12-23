@@ -90,15 +90,16 @@ async function lineup(quality) {
             return body.geometry.getAttribute('guardRoot').getY(0)
         })
         let originalContact
-        for (const view of ['close', 'far', 'return']) {
+        for (const view of ['close', 'middle', 'far', 'return']) {
             await page.evaluate(
                 ({ view, y }) => {
                     const [x, z] = window.center
-                    window.__tlbView(x, y + 4, z, 0, ...(view === 'far' ? [340, 590] : [30, 40]))
+                    const offset = view === 'far' ? [340, 590] : view === 'middle' ? [120, 210] : [30, 40]
+                    window.__tlbView(x, y + 4, z, 0, ...offset)
                 },
                 { view, y },
             )
-            if (view !== 'far' && quality !== 'low')
+            if ((view === 'close' || view === 'return') && quality !== 'low')
                 await page.waitForFunction(() =>
                     window.army.children.some((o) => o.visible && ['guard', 'guard:medium'].includes(o.geometry.name)),
                 )
@@ -148,7 +149,8 @@ async function lineup(quality) {
                 stats.lods.reduce((a, b) => a + b),
                 14,
             )
-            if (view === 'far') assert.equal(stats.lods[4], 14)
+            if (view === 'middle') assert.equal(stats.lods[3], 14)
+            else if (view === 'far') assert.equal(stats.lods[4], 14)
             else {
                 const close = stats.lods[0] + stats.lods[1]
                 assert.ok(stats.lods[0] <= 2 && close <= 12)
@@ -156,7 +158,7 @@ async function lineup(quality) {
             }
             if (view === 'close') originalContact = corrected
             if (view === 'return') assert.deepEqual(corrected, originalContact)
-            if (view === 'far') assert.equal(corrected.length, 0)
+            if (view === 'middle' || view === 'far') assert.equal(corrected.length, 0)
             reference ??= poses
             assert.deepEqual(poses, reference)
             if (view !== 'return') await shot(page, [quality, time, view].join('-'))
@@ -298,25 +300,7 @@ async function interactions() {
     assert.equal(arrows.flying, volley.arrows)
     assert.equal(arrows.trails, volley.arrows)
 
-    // Trigger the end screen in this disposable page; use the real restart button.
-    await page.evaluate(() => {
-        const store = window.__tlbStore
-        window.previousBattle = store.battle
-        store.status = 'gameover'
-        store.winner = 'player'
-        store.isGameOver = true
-    })
-    await page.getByRole('button', { name: 'Restart', exact: true }).click()
-    await page.waitForFunction(
-        () => window.__tlbStore.battle !== window.previousBattle && window.__tlbStore.status === 'playing',
-    )
-    await page.evaluate(() => {
-        const store = window.__tlbStore
-        delete window.previousBattle
-        for (let i = 0; i < 60; i++) store.step(0.05)
-        store.refresh()
-    })
-    await wait(page, 30)
+    await restartBattle(page)
     const restart = await flags()
     log('restart', restart)
     assert.equal(restart.selected + restart.rings, 0)
@@ -324,25 +308,71 @@ async function interactions() {
     await page.close()
 }
 
+async function restartBattle(page, steps = 60) {
+    // Trigger the end screen in this disposable page; use the real restart button.
+    await page.evaluate(() => {
+        const store = window.__tlbStore
+        window.previousBattle = new WeakRef(store.battle)
+        store.status = 'gameover'
+        store.winner = 'player'
+        store.isGameOver = true
+    })
+    await page.getByRole('button', { name: 'Restart', exact: true }).click()
+    await page.waitForFunction(
+        () => window.__tlbStore.battle !== window.previousBattle.deref() && window.__tlbStore.status === 'playing',
+    )
+    await page.evaluate((steps) => {
+        const store = window.__tlbStore
+        for (let i = 0; i < steps; i++) store.step(0.05)
+        store.refresh()
+    }, steps)
+    await wait(page, 30)
+}
+
 // Take memory samples on the same page after warming the same views in both maps.
 async function rematches() {
     const page = await open('standard')
+    const session = await page.context().newCDPSession(page)
     const snapshots = []
-    for (const map of ['standard', 'forest', 'standard', 'forest', 'standard', 'forest', 'standard']) {
-        await page.evaluate((map) => window.start(map, 'noon'), map)
-        await wait(page, 30)
+    const restarts = Number(process.env.RESTARTS ?? 4)
+    assert.ok(Number.isInteger(restarts) && restarts >= 4)
+    const maps = ['standard', 'forest', 'standard', 'forest', 'standard', 'forest', 'standard']
+    for (const map of [...maps, ...Array(restarts).fill('restart')]) {
+        await page.evaluate(() => {
+            window.previousGroups = window.army.parent.children.filter((o) => o.isGroup).map((o) => new WeakRef(o))
+        })
+        if (map === 'restart') {
+            await restartBattle(page, 0)
+        } else {
+            await page.evaluate((map) => {
+                const previous = window.__tlbStore.battle
+                window.previousBattle = previous ? new WeakRef(previous) : undefined
+                window.start(map, 'noon')
+            }, map)
+            await wait(page, 30)
+        }
+        await page.requestGC()
+        await wait(page, 3)
         await page.requestGC()
         const data = await page.evaluate(() => ({
             ...window.renderer.info.memory,
             programs: window.renderer.info.programs.length,
             heap: performance.memory.usedJSHeapSize,
+            released: !window.previousBattle?.deref(),
+            detachedGroups: window.previousGroups.filter((ref) => ref.deref()?.parent === null).length,
             units: window.__tlbRenderStats().army.renderedSoldiers,
             labels: document.querySelectorAll('.world-label').length,
         }))
+        const { usedSize, backingStorageSize } = await session.send('Runtime.getHeapUsage')
+        Object.assign(data, { usedSize, backingStorageSize })
         snapshots.push({ map, ...data })
         log('rematch', { map, ...data })
     }
-    for (const map of ['standard', 'forest']) {
+    for (const sample of snapshots) {
+        assert.ok(sample.released, 'Previous battle retained at ' + sample.map)
+        assert.equal(sample.detachedGroups, 0, 'Detached scene groups retained at ' + sample.map)
+    }
+    for (const map of ['standard', 'forest', 'restart']) {
         const samples = snapshots.filter((s) => s.map === map).slice(1)
         for (const key of ['units', 'labels', 'textures', 'geometries', 'programs']) {
             assert.equal(new Set(samples.map((s) => s[key])).size, 1, map + ' ' + key)

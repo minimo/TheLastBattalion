@@ -39,4 +39,26 @@ describe('近傍検索', () => {
         const count = hash.collectContacts(self, 6, 5, out)
         expect(out.slice(0, count).map(s => s.id)).toEqual([1, 3, 2])
     })
+
+    it('押し合い中の位置更新は元のセル順と倍精度を保ち、増援・再構築後に古い位置を使わない', () => {
+        const hash = createSpatialHash()
+        const self = soldier(0, 16, 16, 'player'), left = soldier(1, 13, 16, 'cpu')
+        const right = soldier(2, 21, 16, 'player'), leaving = soldier(3, 18, 16, 'cpu')
+        const out: Soldier[] = []
+        const contacts = () => out.slice(0, hash.collectContacts(self, 6, 5, out)).map(s => s.id)
+        const group = [self, left, right, leaving]
+        hash.rebuild(group, true)
+        expect(contacts()).toEqual([1, 3])
+        left.x = self.x + 1
+        right.x -= 1e-8
+        leaving.y += 10
+        for (let i = 1; i < group.length; i++) hash.updatePosition(i, group[i]!)
+        expect(contacts()).toEqual([1, 2])
+        const reinforcements = Array.from({ length: 1100 }, (_, i) => soldier(i + 4, 100, 100, 'cpu'))
+        hash.rebuild([...reinforcements, right, self], true)
+        expect(contacts()).toEqual([2])
+        hash.rebuild([self, right])
+        right.x += 1
+        expect(contacts()).toEqual([])
+    })
 })

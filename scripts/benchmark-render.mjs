@@ -9,10 +9,15 @@ const mass = Number(process.env.MASS ?? 0)
 if (!Number.isInteger(mass) || mass < 0 || mass > 20000) throw new Error('MASS must be 0–20000')
 const massFog = process.env.MASS_FOG === '1'
 if (massFog && !mass) throw new Error('MASS_FOG requires MASS')
+const checkShadows = process.env.CHECK_SHADOW_REUSE === '1'
+if (checkShadows && (!mass || mass < 1000 || process.env.QUALITY === 'high'))
+    throw new Error('CHECK_SHADOW_REUSE requires MASS >= 1000 at low or standard quality')
 const checkUploads = process.env.CHECK_UPLOADS === '1'
 if (checkUploads && !mass) throw new Error('CHECK_UPLOADS requires MASS')
 const mixed = process.env.MIXED === '1'
 const melee = process.env.MELEE === '1'
+const meleeCount = Number(process.env.MELEE_COUNT ?? 2400)
+if (![2400, 10000].includes(meleeCount)) throw new Error('MELEE_COUNT must be 2400 or 10000')
 const rest = melee && process.env.MELEE_REST === '1'
 const idle = melee && process.env.MELEE_IDLE === '1'
 if (melee && (mixed || process.env.FORMATION === '1')) throw new Error('Use MELEE alone')
@@ -49,7 +54,7 @@ try {
         console.error(m.text().slice(0, 600))
     })
     await page.addInitScript(level => localStorage.setItem('tlb.graphics.quality', level), quality)
-    if (formation || checkUploads) await page.addInitScript(() => {
+    if (formation || checkUploads || checkShadows) await page.addInitScript(() => {
         window.__THREE_DEVTOOLS__ = new EventTarget()
         window.__THREE_DEVTOOLS__.addEventListener('observe', ({ detail }) => {
             if (detail.isScene) (window.scenes ??= []).push(detail)
@@ -113,7 +118,7 @@ try {
         }, {count: mass, massFog})
         await wait(10)
         if (formation) {
-            await page.evaluate(({ mixed, melee, crowded }) => {
+            await page.evaluate(({ mixed, melee, meleeCount, crowded }) => {
                 const store = window.__tlbStore, battle = store.battle
                 const base = battle.soldiers.find(s => s.owner === 'player' && s.type === 'infantry')
                 const home = battle.homes.player, x = home.x + home.front * 410, z = home.y + 210
@@ -121,11 +126,12 @@ try {
                     // Opposing ranks strike in place, on the real terrain. Keep the same
                     // IDs, coverage and attack phases on every pass, independent of FPS.
                     const types = ['pikeman', 'infantry', 'infantry', 'engineer', 'infantry', 'cavalry', 'pikeman']
-                    battle.soldiers = Array.from({ length: 2400 }, (_, i) => {
-                        const row = Math.floor(i / 60), col = i % 60
+                    const columns = meleeCount === 10000 ? 100 : 60
+                    battle.soldiers = Array.from({ length: meleeCount }, (_, i) => {
+                        const row = Math.floor(i / columns), col = i % columns
                         return {
                             ...base, id: 100000 + i, owner: row % 2 ? 'cpu' : 'player', type: types[(col + row) % types.length],
-                            x: x + (col - 29.5) * 4.5, y: z + (row - 19.5) * 5.5,
+                            x: x + (col - (columns - 1) / 2) * 4.5, y: z + (row - (meleeCount / columns - 1) / 2) * 5.5,
                             // Alternate free and restricted swings without running the collision solver.
                             ...(crowded ? { crowding: col % 2 } : {}),
                             state: 'fight', heading: row % 2 ? Math.PI : 0, moving: false, vx: 0, vy: 0, swing: 0,
@@ -165,7 +171,7 @@ try {
                             s.state = view === 'melee-rest' ? 'hold' : 'fight'
                             s.tired = view === 'melee-rest' && s.id % 3 === 0
                         }
-                        const [dx, dy, dz] = view === 'melee-close' ? [-12, 22, 42] : [-48, 105, 118]
+                        const [dx, dy, dz] = view === 'melee-all' ? [0, 900, 140] : view === 'melee-close' ? [-12, 22, 42] : [-48, 105, 118]
                         window.__tlbView(x, 14, z, dx, dy, dz)
                         return
                     }
@@ -175,10 +181,13 @@ try {
                     const [dy, dz] = view === 'zoom-far' ? (mixed ? [340, 590] : [260, 460]) : view === 'zoom-out' ? [66, 112] : [10, 32]
                     window.__tlbView(x, ground + 3.5, z, -8, dy, dz)
                 }
-            }, { mixed, melee, crowded: process.env.MELEE_CROWD === '1' })
+            }, { mixed, melee, meleeCount, crowded: process.env.MELEE_CROWD === '1' })
             await wait(8)
         }
-        const views = melee ? ['melee-wide', 'melee-close', ...(idle ? ['melee-idle'] : []), ...(rest ? ['melee-rest'] : [])] : formation ? ['formation', 'zoom-out', 'zoom-far', 'zoom-in'] : mass ? [`mass-${mass}${massFog ? '-fog' : ''}`]
+        const views = melee ? [
+            ...(meleeCount === 10000 ? ['melee-all'] : []), 'melee-wide', 'melee-close',
+            ...(idle ? ['melee-idle'] : []), ...(rest ? ['melee-rest'] : []),
+        ] : formation ? ['formation', 'zoom-out', 'zoom-far', 'zoom-in'] : mass ? [`mass-${mass}${massFog ? '-fog' : ''}`]
             : checkpoints ? checkpoints.map(t => `battle-${t}`)
             : forts ? ['overview', 'entrance', 'interior']
             : playing ? ['overview'] : ['overview', 'close']
@@ -293,6 +302,10 @@ try {
                     arrows: battle.arrows.length }
             }, { count: frames, replay: !!checkpoints, melee, stationary: view === 'melee-idle' })
             if (result.quality !== quality) throw new Error('Requested quality was not applied')
+            if (checkShadows) {
+                const { checkOverviewShadows } = await import('./check-overview-shadows.mjs')
+                result.shadowComparison = await checkOverviewShadows(page)
+            }
             // Measure actual instance uploads after timing, without instrumenting the benchmark itself.
             if (checkUploads) {
                 result.uploads = await page.evaluate(async () => {
@@ -334,13 +347,18 @@ try {
                 if (result.army.culledSoldiers < hidden) throw new Error('Hidden enemies entered a draw batch')
             }
             if (formation) {
-                if (melee && (result.fighting !== (view === 'melee-rest' ? 0 : 2400) || !result.army.shadowSoldiers || !result.army.unitLods[2]))
-                    throw new Error('Missing melee troops or shadows')
+                if (melee) {
+                    if (result.fighting !== (view === 'melee-rest' ? 0 : meleeCount)) throw new Error('Melee count changed')
+                    if (view === 'melee-all') {
+                        if (result.army.renderedSoldiers - result.army.shadowOnlySoldiers !== meleeCount)
+                            throw new Error('Not all melee troops are on screen')
+                    } else if (!result.army.shadowSoldiers || !result.army.unitLods[2]) throw new Error('Missing troops or shadows')
+                }
                 if (view === 'zoom-far' && result.army.unitLods[4] !== 70) throw new Error('Missing distant guards')
                 if (result.army.unitLods.reduce((a, b) => a + b, 0) !== result.army.renderedSoldiers) throw new Error('Lost a soldier')
                 if ((guard === '0' || quality === 'low') && (result.army.unitLods[0] || result.army.unitLods[1])) throw new Error('Unexpected guards')
             }
-            if (melee && view !== 'melee-idle' && view !== 'melee-rest' && process.env.CHECK_COVERAGE === '1') {
+            if (melee && view !== 'melee-all' && view !== 'melee-idle' && view !== 'melee-rest' && process.env.CHECK_COVERAGE === '1') {
                 const { checkMeleeCoverage } = await import('./check-melee-coverage.mjs')
                 const coverage = await checkMeleeCoverage(page)
                 console.error(view, coverage)
