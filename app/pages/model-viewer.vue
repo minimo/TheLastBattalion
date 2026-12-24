@@ -78,6 +78,7 @@ const motions = computed(() => MOTIONS.filter(m => available(m.value)))
 const isArcher = computed(() => state.type === 'archer')
 const keyLabel = computed(() => {
   switch (state.motion) {
+    case 'ready': return '構えた姿勢で止める'
     case 'attack': return isArcher.value ? '発射で止める' : '命中で止める'
     case 'close': return '命中で止める'
     case 'build':

@@ -79,7 +79,7 @@ function landmarks(rig: TroopRig) {
         return [-1, 1].map((s, i) => ({
             bone: 14 + 3 * i,
             hip: new Vector3(s * 0.1, 0.83, 0),
-            knee: new Vector3(s * 0.16, 0.46, i ? -0.08 : 0.22),
+            knee: new Vector3(s * 0.16, 0.46, i ? -0.08 : 0.17),
             foot: new Vector3(s * 0.16, 0.11, i ? -0.22 : 0.17),
         }))
     const legs = rig.rider ? rig.limbs : rig.legs

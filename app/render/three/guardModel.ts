@@ -9,8 +9,10 @@ interface Clip {
     start: number
     frames: number
 }
-type Motion = 'Idle' | 'Walk' | 'Run' | 'Strike' | 'Block' | 'Hit' | 'Fall' | 'WalkUp' | 'WalkDown' | 'RunUp' | 'RunDown'
-export type GuardClips = Record<Motion | 'CloseStrike' | 'HitRight' | 'Rest' | 'Falls', Clip>
+const gaits = ['Walk', 'Run', 'WalkUp', 'WalkDown', 'RunUp', 'RunDown'] as const
+type Gait = (typeof gaits)[number]
+type Motion = 'Draw' | 'Idle' | 'Strike' | 'Block' | 'Hit' | 'Fall' | Gait
+export type GuardClips = Record<Motion | 'CloseStrike' | 'HitRight' | 'Rest' | 'Falls' | `Armed${Gait}`, Clip>
 
 export interface GuardRange {
     start: number
@@ -177,13 +179,57 @@ function guardVariants(source: Uint16Array, base: Header['clips'], bones: number
     const HitRight = { start: CloseStrike.start + CloseStrike.frames + 1, frames: base.Hit.frames }
     const Rest = { start: HitRight.start + HitRight.frames + 1, frames: 11 }
     const Falls = { start: Rest.start + Rest.frames + 1, frames: fallRows - 1 }
-    const data = new Uint16Array((Falls.start + fallRows) * stride)
+    let rows = Falls.start + fallRows
+    const armed = {} as Record<`Armed${Gait}`, Clip>
+    for (const name of gaits) {
+        armed[`Armed${name}`] = { start: rows, frames: base[name].frames }
+        rows += base[name].frames + 1
+    }
+    const data = new Uint16Array(rows * stride)
     data.set(source)
     const matrix = new THREE.Matrix4()
     const read = (offset: number) => {
         for (let i = 0; i < 12; i++)
             matrix.elements[4 * (i % 4) + Math.floor(i / 4)] = THREE.DataUtils.fromHalfFloat(source[offset + i]!)
         return matrix
+    }
+    function write(offset: number) {
+        for (let i = 0; i < 12; i++)
+            data[offset + i] = THREE.DataUtils.toHalfFloat(matrix.elements[4 * (i % 4) + Math.floor(i / 4)]!)
+    }
+    // During repositioning keep the drawn sword and shield relative to
+    // the moving chest. Preserve the exact stride, slope and cloth tracks.
+    const guard = base.Strike.start * stride
+    const inverse = read(guard + 2 * 12).clone().invert()
+    const left = new THREE.Vector3(-0.246, 1.31, 0.105).applyMatrix4(read(guard + 8 * 12))
+    const right = new THREE.Vector3(0.194, 1.31, -0.035).applyMatrix4(read(guard + 11 * 12))
+    const shield = new THREE.Matrix4(), sword = new THREE.Matrix4()
+    const pivot = new THREE.Vector3()
+    function swingArm(turn: THREE.Matrix4, shoulder: THREE.Vector3, angle: number) {
+        turn.makeRotationX(angle)
+        turn.setPosition(pivot.copy(shoulder).applyMatrix4(turn).negate().add(shoulder))
+    }
+    for (const name of gaits) {
+        const from = base[name]
+        const to = armed[`Armed${name}`]
+        const running = name.startsWith('Run')
+        for (let frame = 0; frame <= from.frames; frame++) {
+            const a = (from.start + frame) * stride
+            const b = (to.start + frame) * stride
+            data.set(source.subarray(a, a + stride), b)
+            const torso = read(a + 2 * 12).clone().multiply(inverse)
+            // Keep the raised shield clear of the knee. Both hands absorb
+            // the stride without letting the blade slip out of the grip.
+            const swing = Math.cos(2 * Math.PI * frame / from.frames + (running ? 0.24 : -0.16))
+            swingArm(shield, left, (running ? -0.34 : 0) + 0.055 * swing)
+            swingArm(sword, right, -(running ? 0.13 : 0.08) * swing)
+            for (const bone of [8, 9, 10, 11, 12, 13, 20]) {
+                read(guard + bone * 12)
+                matrix.premultiply(bone <= 10 ? shield : sword)
+                matrix.premultiply(torso)
+                write(b + bone * 12)
+            }
+        }
     }
     function variant(from: Clip, to: Clip, first: number, pivot: THREE.Vector3, peak: number) {
         for (let frame = 0; frame <= from.frames; frame++) {
@@ -199,10 +245,10 @@ function guardVariants(source: Uint16Array, base: Header['clips'], bones: number
                     : new THREE.Euler(0, -0.38 * weight, 0.24 * weight)
             const rotation = new THREE.Matrix4().makeRotationFromEuler(angles)
             rotation.setPosition(center.clone().sub(center.clone().applyMatrix4(rotation)))
-            for (let bone = first; bone <= 13; bone++) {
+            for (let bone = first; bone < bones; bone++) {
+                if (bone >= 14 && bone < 20) continue // Leave both legs planted.
                 read(a + bone * 12).premultiply(rotation)
-                for (let i = 0; i < 12; i++)
-                    data[b + bone * 12 + i] = THREE.DataUtils.toHalfFloat(matrix.elements[4 * (i % 4) + Math.floor(i / 4)]!)
+                write(b + bone * 12)
             }
         }
     }
@@ -231,12 +277,11 @@ function guardVariants(source: Uint16Array, base: Header['clips'], bones: number
             read(src + j * 12)
             if (j === 3 || j === 4) matrix.premultiply(head)
             matrix.premultiply(torso)
-            for (let k = 0; k < 12; k++)
-                data[dst + j * 12 + k] = THREE.DataUtils.toHalfFloat(matrix.elements[4 * (k % 4) + Math.floor(k / 4)]!)
+            write(dst + j * 12)
         }
     }
     bakeFalls(data, bones, 0, undefined, { Fall: base.Fall, Falls })
-    return { data, clips: { ...base, CloseStrike, HitRight, Rest, Falls } }
+    return { data, clips: { ...base, ...armed, CloseStrike, HitRight, Rest, Falls } }
 }
 
 export function createGuardCore() {

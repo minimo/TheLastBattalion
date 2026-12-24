@@ -405,6 +405,15 @@ describe('槍兵', () => {
         Object.assign(enemy, { x: pike.x + 4, y: pike.y })
         Object.assign(pike, { targetId: enemy.id, thinkTimer: 1, attackTimer: 0 })
         updateBattle(battle, 1 / 30)
+        expect(pike.weaponReady).toBeGreaterThan(0)
+        expect(pike.weaponReady).toBeLessThan(1)
+        expect(pike.swing).toBe(0)
+        // 槍を構えて突くまで敵を密着させておく。
+        for (let i = 0; i < 20 && !pike.swing; i++) {
+            Object.assign(enemy, { x: pike.x + 4, y: pike.y })
+            updateBattle(battle, 1 / 30)
+        }
+        expect(pike.weaponReady).toBe(1)
         expect(pike.swing).toBe(.45)
         expect(pike.crowding).toBeGreaterThanOrEqual(.45)
         const width = pike.crowding

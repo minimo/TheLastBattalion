@@ -9,6 +9,8 @@ import { packPose, poseRows, troopSeed } from './troopVariation'
 const pitches = [0, 0.55, 1.08, Math.PI / 2]
 const steps = 12
 const full = steps - 1
+const reachString = 6
+export const raiseFraction = reachString / full
 
 export function bowFrame(row: number) {
     if (row >= 104 && row < 136) return row - 104 + 16
@@ -23,43 +25,98 @@ export function aimRows(
     out: { row: number; incline: number; blend: number },
     start: number,
     aim: number,
-    swing: number,
+    progress: number,
     loaded: boolean,
 ) {
     const pitch = Math.min(Math.PI / 2, Math.max(0, aim))
     const low = pitch <= pitches[1]! ? 0 : pitch <= pitches[2]! ? 1 : 2
-    // The simulation starts the 0.7 s cycle at release, including the last shot.
-    const step = Math.min(loaded ? full : 4, Math.max(0, Math.round((1 - swing / 0.7) * full)))
+    const step = Math.min(loaded ? full : 4, Math.max(0, Math.round(progress * full)))
     out.row = start + atlasRow(low, step)
     out.incline = start + atlasRow(low + 1, step)
     out.blend = Math.fround((pitch - pitches[low]!) / (pitches[low + 1]! - pitches[low]!))
 }
 
-// The nock is the axis of elevation. Both fingertips meet it before release,
-// then the string snaps forward while the drawing hand recoils to the cheek.
-export function bowPose(r: TroopRig, frame: number) {
+// Pass in front of the shoulder on the way up and clear the quiver
+// before coming forward. Use the same return arc on subsequent shots.
+const quiver = point(31, 160, -16)
+const reachOverShoulder = new T.CubicBezierCurve3(
+    point(30, 76, 9), point(38, 105, 51), point(43, 169, 35), quiver,
+)
+const pickup = 0.56
+const reachNock = 0.86
+
+function bringArrowForward(string: T.Vector3, t: number) {
+    return new T.CubicBezierCurve3(quiver, point(36, 177, 3), point(26, 148, 38), string).getPoint(t)
+}
+
+export function drawingElbow(frame: number, raise: number) {
+    const step = frame % steps
+    const outside = point(1, -0.22, -0.16)
+    if (frame < 0) return point(0.46, -0.4, -1).lerp(outside, Math.min(1, raise * 2))
+    const draw = step === 0 || step === 1 ? 1 : step === 2 ? 0.5 : Math.max(0, (step - 7) / (full - 7))
+    return outside.lerp(point(1, -0.38, -0.36), draw)
+}
+
+export function bowPose(r: TroopRig, frame: number, raise = 0, swing = 0, lean = 0, run = false) {
     const grip = r.arms[0]!.hand,
         nock = r.arms[1]!.hand
-    const aiming = frame >= 0
-    const step = aiming ? frame % steps : 4
-    const lift = step <= 1 ? 1 : step < 5 ? (5 - step) / 4 : Math.min(1, (step - 5) / 5)
-    const pitch = aiming ? pitches[Math.floor(frame / steps)]! : 0
+    // The drawing arm hangs by the hip. Carry the stave fore-and-aft
+    // beside the left leg and keep both ends tied to the relaxed string.
+    if (frame < 0) {
+        const ready = shotPose(r, reachString)
+        const rotation = new T.Matrix4().makeRotationX(Math.PI / 2 - lean + 0.07 * swing)
+        const q = new T.Quaternion().setFromRotationMatrix(rotation)
+        rotation.makeRotationFromQuaternion(q.slerp(new T.Quaternion().setFromRotationMatrix(ready.rotation), raise))
+        const origin = point(-35 * r.wide, (run ? 98 : 86) + 3 * swing ** 2, 8 - (run ? 12 : 7) * swing)
+            .lerp(ready.grip, raise)
+        origin.x -= 13 * Math.sin(Math.PI * raise)
+        const rotate = (p: T.Vector3) => p.clone().sub(grip).applyMatrix4(rotation).add(origin)
+        const string = rotate(nock.clone().add(point(0, 0, 35)))
+        const hand = raise < pickup
+            ? reachOverShoulder.getPoint(raise / pickup)
+            : bringArrowForward(ready.string, reachNock * (raise - pickup) / (1 - pickup))
+        return { grip: origin, hand, string, rotation, rotate, nocked: false, lift: 0, pull: 0 }
+    }
+    return shotPose(r, frame)
+}
+
+function shotPose(r: TroopRig, frame: number) {
+    const grip = r.arms[0]!.hand, nock = r.arms[1]!.hand
+    const step = frame % steps
+    const lift = step <= 1 ? 1 : step < 5 ? (5 - step) / 4 : (step - 5) / (full - 5)
+    const pitch = pitches[Math.floor(frame / steps)]!
     const tilt = 0.5 * (1 - lift) - pitch * lift - (step === 1 ? 0.055 : 0)
     const rotation = new T.Matrix4().makeRotationFromEuler(new T.Euler(tilt, -0.18 * (1 - lift), -0.37 * (1 - lift), 'YXZ'))
-    const rotate = (p: T.Vector3) => p.clone().sub(nock).applyMatrix4(rotation).add(nock)
+    // Anchor at the drawing cheek as the torso opens towards the shot.
+    const cheek = r.goblin ? point(21, 148, 18) : point(15, 148, 10)
+    const anchor = point(9, 148, 10).lerp(cheek, lift)
+    const origin = grip.clone().sub(nock).applyMatrix4(rotation).add(anchor)
+    const rotate = (p: T.Vector3) => p.clone().sub(grip).applyMatrix4(rotation).add(origin)
     const pull = step === 0 ? 1 : step < 7 ? 0 : (step - 7) / (full - 7)
     const string = rotate(nock.clone().add(point(0, 0, (1 - pull) * 35)))
     const hand = string.clone()
-    if (aiming && step > 0 && step < 7) {
-        const cheek = nock.clone().add(point(7, -1, -7))
-        const quiver = point(29, 158, -16)
-        if (step <= 3) hand.lerpVectors(cheek, quiver, (step - 1) / 2)
-        else
-            hand.lerpVectors(quiver, string, (step - 3) / 4).add(
-                point(14, 5, 0).multiplyScalar(Math.sin((Math.PI * (step - 3)) / 4)),
-            )
+    if (step > 0 && step < 7) {
+        if (step <= 3) hand.lerpVectors(cheek.add(point(4, -1, -5)), quiver, (step - 1) / 2)
+        else hand.copy(bringArrowForward(string, reachNock * (step - 3) / (reachString - 3)))
     }
-    return { grip: rotate(grip), hand, string, rotation, rotate, nocked: aiming && step >= 7, lift }
+    return { grip: origin, hand, string, rotation, rotate, nocked: step >= 7, lift, pull }
+}
+
+// A steep shot can put the grip beyond a straight arm. Slide the bow
+// back along the shaft, leaving a slight bend and the full-draw nock
+// at the cheek. The relaxed string travels with the bow.
+export function fitBowReach(r: TroopRig, pose: ReturnType<typeof bowPose>, torso: T.Matrix4) {
+    const { shoulder, elbow, hand } = r.arms[0]!
+    const reach = shoulder.distanceTo(elbow) + elbow.distanceTo(hand) - 1
+    const offset = pose.grip.clone().sub(shoulder.clone().applyMatrix4(torso))
+    const excess = offset.lengthSq() - reach * reach
+    if (excess <= 0) return
+    const axis = point(0, 0, 1).applyMatrix4(pose.rotation)
+    const along = offset.dot(axis)
+    const shift = Math.sqrt(Math.max(0, along * along - excess)) - along
+    pose.grip.addScaledVector(axis, shift)
+    pose.string.addScaledVector(axis, shift * (1 - pose.pull))
+    if (pose.nocked) pose.hand.copy(pose.string)
 }
 
 export type Launch = NonNullable<Arrow['release']>
@@ -68,7 +125,7 @@ export type Launch = NonNullable<Arrow['release']>
 // body width and interpolation. Only evaluated once per flying arrow.
 export function bowSocket(data: Uint16Array, start: number, r: TroopRig, shot: Launch, base: number) {
     const rows = { row: 0, incline: 0, blend: 0 }
-    aimRows(rows, start, shot.aim, 0, true)
+    aimRows(rows, start, shot.aim, 1, true)
     const element = (i: number) => {
         const read = (row: number) => T.DataUtils.fromHalfFloat(data[(row * bones + B.arrow) * 12 + i]!)
         const a = read(rows.row)

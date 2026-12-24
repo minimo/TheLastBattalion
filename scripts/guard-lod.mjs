@@ -387,7 +387,7 @@ export function guardLods(bones) {
             const side = s < 0 ? 'L' : 'R',
                 z = s < 0 ? 17 : -22
             const hip = xyz(s * 11, 82, 0),
-                knee = xyz(s * 16, 46, s < 0 ? 22 : -8),
+                knee = xyz(s * 16, 46, s < 0 ? 17 : -8),
                 ankle = xyz(s * 16, 10, z)
             rod('Thigh' + side, hip, knee.clone().lerp(hip, -0.115), 10, 7.5, 'plate', limb)
             rod('Shin' + side, knee.clone().lerp(ankle, -0.1), ankle.clone().lerp(knee, -0.1), 7.9, 5.2, 'plate', limb)
@@ -483,23 +483,23 @@ export function guardLods(bones) {
                     across = xyz(0.81, -0.19, 0).normalize()
                 const at = (d, w = 0) => grip.clone().addScaledVector(axis, d).addScaledVector(across, w)
                 if (!tiny) {
-                    rod('HandR', at(-13), at(10), 2.2, 2, 'strap')
-                    rod('HandR', at(9, -11), at(9, 11), 1.6, 1.6, 'gold')
+                    rod('Sword', at(-13), at(10), 2.2, 2, 'strap')
+                    rod('Sword', at(9, -11), at(9, 11), 1.6, 1.6, 'gold')
                 }
                 if (tiny) {
                     // Diamond blade, two planes meeting at the same sharp point.
                     const normal = axis.clone().cross(across).normalize()
                     for (const direction of [across, normal]) {
-                        const p = grip.clone().addScaledVector(direction, 3.5),
-                            q = grip.clone().addScaledVector(direction, -3.5)
+                        const p = at(8).addScaledVector(direction, 2.8),
+                            q = at(8).addScaledVector(direction, -2.8)
                         const n = axis.clone().cross(direction)
-                        face([p, q, at(81)], n, 'ridge', 'HandR')
-                        face([p, q, at(81)], n.negate(), 'ridge', 'HandR')
+                        face([p, q, at(81)], n, 'ridge', 'Sword')
+                        face([p, q, at(81)], n.negate(), 'ridge', 'Sword')
                     }
-                } else rod('HandR', at(8), at(81), 3.4, 1, 'ridge', 4)
+                } else rod('Sword', at(8), at(81), 2.8, 0.6, 'ridge', 4)
             }
         }
-        if (!tiny) rod('Scabbard', xyz(-20, 93, -1), xyz(-35, 36, -36), 3.4, 1.8, 'strap')
+        rod('Scabbard', xyz(-20, 93, 9), xyz(-38.2, 35.5, -36.4), 4.2, 2.15, 'strap')
         shield(level)
         ranges.push({ start, count: indices.length - start })
     }

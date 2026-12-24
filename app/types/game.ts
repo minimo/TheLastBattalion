@@ -50,6 +50,8 @@ export interface Soldier {
     targetId: number
     thinkTimer: number
     attackTimer: number
+    /** 抜剣・槍の持ち替え・最初の矢をつがえる動作の進行度（0〜1）。 */
+    weaponReady?: number
     /** 攻撃モーションの残り時間（秒）。 */
     swing: number
     /** 描画専用。作業、近接時の振り幅の制限（0〜1）、直近の衝撃。 */

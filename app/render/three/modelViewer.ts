@@ -13,6 +13,8 @@ import { launchSocket } from './troopMotion'
 import { gaitOffset, troopSeed } from './troopVariation'
 import { createArrowGeometry } from './unitModels'
 import { strideLength } from './troopGait'
+import { prepareDuration } from '../../game/weapon'
+import { contactTime, previewWeapon } from './weaponPreview'
 import { METER } from '../../game/dimensions'
 
 export type ViewerMotion =
@@ -71,7 +73,7 @@ export const canAttack = (owner: Army, type: UnitType) => {
     const rig = rigs[owner][type]
     return !rig.pack && type !== 'scout'
 }
-export const canReady = (owner: Army, type: UnitType) => type === 'infantry' || type === 'pikeman' || rigs[owner][type].bow
+export const canReady = (owner: Army, type: UnitType) => prepareDuration({ owner, type }) > 0
 
 export function createModelViewer(canvas: HTMLCanvasElement) {
     const renderer = new T.WebGLRenderer({ canvas, antialias: true })
@@ -138,12 +140,13 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
             case 'tired':
                 return 2
             case 'ready':
-                return rig.bow ? 1 : 1.6
+                return prepareDuration(rig) + 1.6
+            case 'attack':
             case 'close':
+                return contactTime(rig) + (rig.bow ? BOW_SWING : SWING) + 0.35
             case 'build':
             case 'demolish':
-            case 'attack':
-                return rig.bow ? BOW_SWING + 0.3 : WINDUP + SWING + 0.35
+                return WINDUP + SWING + 0.35
             case 'block':
             case 'hitLeft':
             case 'hit':
@@ -222,8 +225,7 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
                 phase = '疲労'
                 break
             case 'ready':
-                s.state = 'fight'
-                phase = rig.bow ? '弓を構える' : '盾を構える'
+                phase = previewWeapon(s, t, true)
                 break
             case 'deliver':
                 s.task = 'deliver'
@@ -237,10 +239,8 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
                 if (settings.motion === 'close') s.crowding = 1
                 if (settings.motion === 'build' || settings.motion === 'demolish') s.task = settings.motion
                 s.state = 'fight'
-                if (rig.bow) {
-                    s.swing = Math.max(0, BOW_SWING - t)
-                    phase = s.swing > 0.35 ? '発射 → 弓を下ろす' : s.swing > 0 ? 'つがえて引く' : '引き絞り'
-                } else if (t + 1e-8 < WINDUP) {
+                if (prepareDuration(rig)) phase = previewWeapon(s, t, false)
+                else if (t + 1e-8 < WINDUP) {
                     s.attackTimer = WINDUP - t
                     phase = '振りかぶり'
                 } else if (t < WINDUP + SWING) {
@@ -303,10 +303,10 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
         visibility.prepare([s], flat, 0, () => rig.radius, view)
         army.select([s], visibility, view)
         const time = settings.motion.startsWith('death') || settings.motion === 'idle' || s.tired ? t : t + 10
-        arrow.visible = rig.bow && settings.motion === 'attack' && t < 0.18
+        arrow.visible = rig.bow && settings.motion === 'attack' && s.swing > BOW_SWING - 0.18
         if (arrow.visible) {
             const { nock, axis, scale } = launchSocket(rig, s, 0)
-            arrow.position.copy(nock).addScaledVector(axis, 2.4 * scale + 65 * t)
+            arrow.position.copy(nock).addScaledVector(axis, 2.4 * scale + 65 * (BOW_SWING - s.swing))
             arrow.scale.set(scale * launchWidth, scale * launchWidth, scale)
             arrow.lookAt(nock.copy(arrow.position).add(axis))
         }
@@ -322,9 +322,9 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
         const rig = rigs[settings.owner][settings.type]
         const long = rig.rider || rig.pike
         const falling = settings.motion.startsWith('death')
-        const y = rig.height * (falling ? 0.34 : 0.5)
+        const y = rig.height * (falling ? 0.34 : rig.pike || rig.lancer ? 0.87 : 0.5)
         const z = long && !falling ? rig.height * 0.25 : 0
-        const distance = rig.height * (falling ? 3.9 : long ? 3.4 : 2.6) * Math.max(1, 1.2 / camera.aspect)
+        const distance = rig.height * (falling ? 3.9 : rig.pike || rig.lancer ? 3.7 : long ? 3.4 : 2.6) * Math.max(1, 1.2 / camera.aspect)
         controls.target.set(0, y, z)
         camera.position.set(
             distance * Math.sin(angle),
@@ -374,8 +374,9 @@ export function createModelViewer(canvas: HTMLCanvasElement) {
             const rig = rigs[settings.owner][settings.type]
             const cycle = cycleOf(rig, settings.motion)
             const keys: Partial<Record<ViewerMotion, number>> = {
-                attack: rig.bow ? 0 : WINDUP + 1e-4,
-                close: WINDUP + 1e-4,
+                ready: prepareDuration(rig) + 0.1,
+                attack: contactTime(rig) + 1e-4,
+                close: contactTime(rig) + 1e-4,
                 build: WINDUP + 1e-4,
                 demolish: WINDUP + 1e-4,
                 deliver: 0.95,

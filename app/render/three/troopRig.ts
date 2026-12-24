@@ -58,10 +58,12 @@ function skeleton(owner: Army, type: UnitType, id: number) {
         else if (type === 'engineer') hand = left ? point(-21, 92, 28) : point(34 * wide, 112, 34)
         else if (left) hand = point(-24 * wide, 116, 41)
         else if (pike) hand = point(31 * wide, 104, 17)
+        // The right hand is also the arrow nock in bind space. Keep the
+        // elbow forward so both arm segments have anatomical lengths.
         const elbow = bow
             ? left
                 ? point(-22, 142, 38)
-                : point(34, 144, -9)
+                : human ? point(21, 147, 29) : point(17, 148, 36)
             : point(s * 31 * wide, shoulderY - 29, lean + (left ? 10 : -5))
         return { shoulder, elbow, hand }
     })
@@ -88,6 +90,7 @@ function skeleton(owner: Army, type: UnitType, id: number) {
         bow,
         pack,
         pike,
+        lancer: type === 'cavalry',
         rider,
         wolf,
         goblin,

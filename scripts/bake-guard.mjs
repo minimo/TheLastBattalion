@@ -34,7 +34,7 @@ function finish(points, normals, coords, shades, skin, hd) {
     for (let i = 0; i < skin.length / 3; i++) {
         const k = 3 * i
         const bone = names[skin[k]]
-        if (bone === 'HandR' || bone === 'HandL') continue
+        if (bone === 'Sword' || bone === 'HandR' || bone === 'HandL') continue
         const x = points[k],
             y = points[k + 1]
         const v = coords[2 * i + 1]
@@ -57,6 +57,14 @@ function finish(points, normals, coords, shades, skin, hd) {
         for (let c = 0; c < 3; c++) shades[k + c] = Math.round(shades[k + c] * shade)
     }
 }
+// Three truncates toward zero. Round to the nearer half so a large
+// translation during the draw does not visibly separate steel and leather.
+function nearestHalf(value) {
+    const bits = DataUtils.toHalfFloat(value)
+    return Math.abs(DataUtils.fromHalfFloat(bits + 1) - value) < Math.abs(DataUtils.fromHalfFloat(bits) - value)
+        ? bits + 1
+        : bits
+}
 const mixer = new AnimationMixer(scene)
 const clips = {},
     poses = []
@@ -75,7 +83,7 @@ for (const clip of animations) {
         for (let i = 0; i < bones; i++)
             for (let r = 0; r < 3; r++)
                 for (let c = 0; c < 4; c++) {
-                    poses.push(DataUtils.toHalfFloat(matrices[16 * i + 4 * c + r]))
+                    poses.push(nearestHalf(matrices[16 * i + 4 * c + r]))
                 }
     }
     action.stop()
@@ -91,7 +99,7 @@ for (let i = 0; i < position.count; i++) {
         z = position.getZ(i)
     if (bone === 'HandL' && y > 0.84 && y < 1.34 && z > 0.43 && normal.getZ(i) > 0.6) lock[i] = 1
     if (bone === 'Helm' && y > 1.48 && y < 1.61 && z > 0.14 && normal.getZ(i) > 0.25) lock[i] = 1
-    if (bone === 'HandR' && y > 1.29) lock[i] = 1
+    if (bone === 'Sword' && y > 1.29) lock[i] = 1
 }
 // Preserve tubular greaves and boots as closed pieces. Do not let the
 // simplifier merge different atlas tiles into a single triangle.
@@ -123,7 +131,7 @@ const medium = Uint16Array.from([...shell, ...retained])
 const [coarse] = MeshoptSimplifier.simplifySloppy(indices, position.array, 3, null, 275 * 3, 1)
 // Grid clustering has discrete jumps. Cap its output with a final edge
 // collapse so a small change to a greave cannot grow the close shadow pass.
-const [shadow] = MeshoptSimplifier.simplify(coarse, position.array, 3, 166 * 3, 1)
+const [shadow] = MeshoptSimplifier.simplify(coarse, position.array, 3, Math.min(166 * 3, coarse.length), 1)
 assert.ok(shadow.length > 0 && shadow.length <= 166 * 3)
 function pack(header, arrays) {
     const json = Buffer.from(JSON.stringify({ version: 3, ...header }))

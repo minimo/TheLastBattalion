@@ -1,3 +1,4 @@
+import { readyToAttack, updateWeaponPose } from './weapon'
 import { leashOf, scanTargets } from './targeting'
 import { TILE, TILE_PX, TILE_VARIANT } from './constants'
 import { DIMENSIONS, m } from './dimensions'
@@ -2162,7 +2163,7 @@ function updateSoldier(battle: Battle, s: Soldier, dt: number, maxShift: number)
             s.heading = Math.atan2(target.x - s.x, target.y - s.y)
         } else if (distance <= reach) {
             s.heading = Math.atan2(target.x - s.x, target.y - s.y)
-            if (s.attackTimer <= 0) {
+            if (readyToAttack(s, dt)) {
                 attack(battle, s, target)
                 s.attackTimer = stats.cooldown * (.85 + battle.random() * .3)
             }
@@ -2192,7 +2193,7 @@ function updateSoldier(battle: Battle, s: Soldier, dt: number, maxShift: number)
         if (distance <= reach) {
             if (s.type === 'engineer') s.task = 'demolish'
             s.heading = Math.atan2(p.x - s.x, p.y - s.y)
-            if (s.attackTimer <= 0) {
+            if (readyToAttack(s, dt)) {
                 attackConstruction(battle, s, site, p)
                 s.attackTimer = stats.cooldown * (.85 + battle.random() * .3)
             }
@@ -2207,7 +2208,7 @@ function updateSoldier(battle: Battle, s: Soldier, dt: number, maxShift: number)
     if (enemyFort && Math.hypot(enemyFort.core.x - s.x, enemyFort.core.y - s.y) <= enemyFort.coreRadius + FORT_ASSAULT_RANGE + stats.range) {
         s.state = 'assault'
         s.heading = Math.atan2(enemyFort.core.x - s.x, enemyFort.core.y - s.y)
-        if (s.attackTimer <= 0 && enemyFort.hp > 0) {
+        if (enemyFort.hp > 0 && readyToAttack(s, dt)) {
             enemyFort.hp = Math.max(0, enemyFort.hp - stats.attack * (.8 + battle.random() * .4) * staminaFactor(squad))
             spendStamina(battle, s, STAMINA.attackCost)
             s.swing = s.type === 'archer' ? .7 : .45
@@ -2789,6 +2790,8 @@ export function updateBattle(battle: Battle, dt: number) {
         if (s.state === 'dead') continue
         const x = s.x, y = s.y
         updateSoldier(battle, s, dt, maxShift)
+        // 間合いの調整や柵の前での押し合いでは構えを解かない。
+        updateWeaponPose(s, dt)
         separate(battle, s)
         holdTether(battle, s, x, y, dt)
         battle.hash.updatePosition(i, s)

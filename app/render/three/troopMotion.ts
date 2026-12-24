@@ -2,7 +2,7 @@ import { bend, segment } from './troopJoints'
 import * as T from 'three'
 import { bakeFalls, sampleFall, troopStride, poseOwners } from './troopFall'
 import { restingPose, restRows } from './troopRest'
-import { aimRows, bowFrame, bowPose, bowSocket, type Launch } from './archery'
+import { aimRows, bowFrame, bowPose, bowSocket, drawingElbow, fitBowReach, raiseFraction, type Launch } from './archery'
 import type { Soldier } from '../../types/game'
 import { B, bones, lanceLength, lanceSlope, point as v, satchel, troops, type TroopRig } from './troopRig'
 import { gaitPhase, strideLength, type GaitState } from './troopGait'
@@ -19,6 +19,7 @@ const frames = {
     second: 120,
     brace: 128,
     leftHit: 136,
+    raise: 144,
     end: troopStride,
 }
 const tau = 2 * Math.PI
@@ -38,11 +39,38 @@ function pulse(frame: number, start: number, peak: number, end: number) {
     return smooth(clamp(frame < peak ? (frame - start) / (peak - start) : (end - frame) / (end - peak)))
 }
 
+// Both lancers use their block keys to lower the lance and leave their
+// brace keys free for combat gaits.
+const raiseStart = (r: TroopRig) => r.lancer ? frames.second : frames.raise
+const raiseEnd = (r: TroopRig) => r.lancer ? frames.brace : frames.end
+const armedGaits = new Map<number, number[]>()
+const available: number[] = []
+const lastHitKey = frames.extra - frames.hit - 1
+const armedCount = (frames.strike - frames.walk) / 2
+for (const r of troops) {
+    if (r.pike || r.bow || r.type === 'infantry') continue
+    if (r.lancer) for (let f = frames.brace; f < frames.leftHit; f++) available.push(r.id * frames.end + f)
+    for (let f = frames.raise; f < frames.end; f++) available.push(r.id * frames.end + f)
+}
+// Both recoil directions start and end in the same pose. Share those
+// endpoints so mounted combat keeps its full stride within the atlas.
+for (const r of troops) {
+    const first = r.id * frames.end + frames.leftHit
+    available.push(first, first + lastHitKey)
+}
+for (const r of troops) {
+    if (!r.pike && !r.lancer && r.type !== 'infantry') continue
+    const rows = available.splice(0, armedCount)
+    if (rows.length !== armedCount) throw Error('Insufficient combat gait storage')
+    armedGaits.set(r.id, rows)
+    for (const row of rows) poseOwners[row] = r.id
+}
+
 const contact = 5
-function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
+function bakeRow(r: TroopRig, f: number, atlas: Uint16Array, armedRow?: number) {
     const { arms, rider, bow, legs } = r
     const write = (bone: number, m: T.Matrix4) => {
-        const offset = ((r.id * frames.end + f) * bones + bone) * 12
+        const offset = ((armedRow ?? r.id * frames.end + f) * bones + bone) * 12
         for (let i = 0; i < 3; i++)
             for (let j = 0; j < 4; j++)
                 atlas[offset + 4 * i + j] = T.DataUtils.toHalfFloat(m.elements[4 * j + i]! * (j === 3 ? r.scale : 1))
@@ -65,7 +93,21 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
     const strike = !melee ? -1 : extra ? f - frames.extra : smash ? f - frames.second : f - frames.strike
     const drawFrame = bow ? bowFrame(f) : -1
     const aiming = drawFrame >= 0
-    const pose = bow ? bowPose(r, drawFrame) : undefined
+    const raising = f >= raiseStart(r) && f < raiseEnd(r)
+    const raise = raising ? smooth((f - raiseStart(r)) / (raiseEnd(r) - raiseStart(r) - 1)) : 0
+    const relaxed = armedRow === undefined && (idle || travel || raising) ? 1 - raise : 0
+    const carry = rider ? 0 : relaxed
+    const lanceCarry = r.lancer ? relaxed : r.pike ? carry : 0
+    const onFoot = travel && !rider
+    const beatPhase = phase + (run ? 0.35 : -0.1)
+    const wave = travel ? Math.cos(rider ? phase : beatPhase) : 0
+    const swing = onFoot ? Math.cos(phase + (run ? 0.24 : -0.16)) : 0
+    const lean = run
+        ? rider
+            ? r.wolf ? 0.24 : 0.18
+            : (r.human ? 0.08 : -0.025) + 0.018 * Math.sin(2 * phase)
+        : (idle?.lean ?? 0) - carry * (r.human ? 0.06 : 0.11)
+    const pose = bow ? bowPose(r, drawFrame, raise, swing, lean, run) : undefined
     const wind = pulse(strike, 0, 2, contact)
     const stroke = pulse(strike, 2, contact, r.orc && !r.pike ? 11 : 9)
     const follow = pulse(strike, contact, r.pike ? 7 : 8, 15)
@@ -90,16 +132,15 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
     const load = pulse(pass, 0, 3, 7)
     // Transfer weight onto the supporting foot. The rider and saddle share
     // the mount's vertical motion, but only the torso turns with the weapon.
-    const wave = travel ? Math.cos(phase) : 0
     const bob = travel
         ? rider
             ? run
                 ? 4 * Math.cos(phase) - 6
                 : 2 * Math.cos(phase * 2) - 5
             : run
-              ? -7 - 4 * Math.cos(2 * phase - 1.8)
-              : -3.5 - 3 * Math.cos(2 * phase)
-        : -(idle?.lower ?? 0) * (rider ? 0.46 : 1)
+              ? -6.4 + 2.9 * Math.cos(2 * phase + 1.03)
+              : -1.35 - 3.1 * Math.cos(2 * phase - 0.28)
+        : 1.5 * carry - (idle?.lower ?? 0) * (rider ? 0.46 : 1)
     // The withers and croup rock around the seat. Use the very same
     // transform on the limb roots and tack, keeping stance targets in world space.
     const beat = run ? phase : 2 * phase
@@ -109,14 +150,14 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
     const back = rider ? translation(v(0, bob, 0)).multiply(around(seat, rock, 0, roll)) : undefined
     const absorb = rider && travel ? (run ? 0.055 : 0.027) * Math.cos(beat - 0.35) : 0
     const shift = v(
-        !rider && travel ? -2.7 * Math.sin(phase) : loadSide - 3 * block - 3 * load + (rider ? 0 : 2.9 * sway),
+        onFoot ? -(run ? 1.6 : 2.7) * Math.sin(beatPhase) : loadSide - 3 * block - 3 * load + (rider ? 0 : 2.9 * sway),
         bob - (rider ? 0 : 3 * wind + (working ? 12 : 5) * stroke + 3 * follow + 1.8 * check + 4 * block + 2 * reach),
         rider ? 0 : weight * (-4 * wind + 8 * stroke + 2 * follow) - 2 * check - 4 * block + 3 * reach,
     )
     const torso = translation(shift).multiply(
         around(
             rider && travel ? seat : v(0, 95 + r.rise, 0),
-            (run ? (rider ? (r.wolf ? 0.24 : 0.18) : 0.12) : (idle?.lean ?? 0)) +
+            lean +
                 absorb +
                 0.23 * rock -
                 0.055 * check -
@@ -126,18 +167,22 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
                 0.27 * hit +
                 0.12 * reach -
                 0.07 * block,
-            (rider ? -0.04 : -0.095) * wave +
+            (rider ? -0.04 : run ? -0.14 : -0.105) * wave +
                 0.24 * look +
                 weight * ((r.orc ? 0.29 : 0.2) * wind - 0.24 * stroke - (thrust ? 0.08 : 0.32) * follow) +
                 side * 0.23 * hit +
                 0.28 * load -
                 0.16 * reach,
-            side * 0.15 * hit - 0.09 * block - 0.028 * sway + (rider ? -0.36 * roll : 0.023 * wave + 0.012 * loadSide),
+            side * 0.15 * hit - 0.09 * block - 0.028 * sway + (rider ? -0.36 * roll : 0.016 * wave + 0.012 * loadSide),
         ),
     )
     // Bend at the waist for high shots. The arms are solved against the
     // world-space bow below, so the bow never receives this pitch twice.
-    if (aiming) torso.multiply(around(v(0, 95, 0), -0.18 * pose!.lift * pose!.rotation.elements[9]!, 0.16 * pose!.lift))
+    const drawTurn = aiming ? 0.49 * pose!.lift : 0
+    if (aiming && pose) {
+        torso.multiply(around(v(0, 95, 0), -0.18 * pose.lift * pose.rotation.elements[9]!, drawTurn))
+        fitBowReach(r, pose, torso)
+    }
     const chest = torso
     write(B.chest, chest)
     // The belt flap hangs in front of a carrier. On the other rigs the
@@ -159,18 +204,36 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
                     r.neck,
                     (idle?.nod ?? 0) -
                         0.8 * absorb -
-                        (rider && run ? 0.09 : 0) -
+                        (rider ? (run ? 0.09 : 0) : onFoot ? lean : 0) -
                         0.06 * stroke -
                         (aiming ? 0.38 * pose!.rotation.elements[9]! : 0),
-                    (aiming ? -0.16 * pose!.lift : look) + 0.07 * wave - 0.12 * wind + 0.19 * stroke + 0.14 * follow,
+                    look - drawTurn + 0.07 * wave - 0.12 * wind + 0.19 * stroke + 0.14 * follow,
                 ),
             ),
     )
     const bowSpace = aiming ? torso.clone().invert() : new T.Matrix4()
     for (const [i, { shoulder, elbow, hand }] of arms.entries()) {
         const base = B.left + 3 * i
+        const transform = (bone: number, m: T.Matrix4) => write(bone, chest.clone().multiply(m))
+        // A free arm swings from the shoulder. Preserve both segment lengths
+        // even on the archer, whose bow grip has a long reach across the body.
+        if (onFoot && ((bow && i === 1) || (engineer && i === 0))) {
+            const side = i ? 1 : -1
+            const drive = side * swing
+            const upper = run ? -0.5 + 0.64 * drive : -0.32 + 0.42 * drive
+            const fore = run ? (bow ? 1.18 + 0.86 * drive : 1.39 + 0.72 * drive) : 0.33 + 0.43 * drive
+            const mid = v(side * 0.41, -Math.cos(upper), Math.sin(upper))
+                .setLength(shoulder.distanceTo(elbow)).add(shoulder)
+            const palm = v(-0.12 * swing, -Math.cos(fore), Math.sin(fore))
+                .setLength(elbow.distanceTo(hand)).add(mid)
+            transform(base, segment(shoulder, elbow, shoulder, mid))
+            transform(base + 1, segment(elbow, hand, mid, palm))
+            transform(base + 2, move(hand, palm).multiply(around(hand, 1.15 - fore)))
+            continue
+        }
         const target = hand.clone()
-        let pitch = 0
+        let pitch = 0,
+            yaw = 0
         if (deliver && !i) {
             // Reach around the left hip, take the pouch, then present it palm up.
             const grasp = satchel().add(v(0, 8, 0))
@@ -225,7 +288,21 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             target.y += 18 * wind
             target.z += 12 * stroke - 6 * wind
         }
-        if (!bow && travel && !rider) target.z += (i ? 1 : -1) * (r.pack ? 3 : 6) * wave
+        if (carry && !bow && !r.pack) {
+            if (!i && shield) {
+                target.lerp(v(-38 * r.wide, (run ? 104 : 91) - 3 * swing, (run ? 24 : 15) - 9 * swing), carry)
+                yaw = (run ? -0.88 : -1.15) * carry
+            } else if (i && r.pike) {
+                target.lerp(v(35 * r.wide, run ? 102 + swing : 99, 18 + (run ? 10 : 6) * swing), carry)
+            } else if (run) {
+                target.set(35 * r.wide, 96 + 9 * swing, 19 + 20 * swing)
+                pitch += 1.35 - 0.32 * swing
+            } else {
+                target.lerp(v((i ? 35 : -31) * r.wide, 82 + 6 * swing ** 2, 10 + (i ? 19 : -19) * swing), carry)
+                pitch += carry * (i ? 1.74 - 0.24 * swing : 0.92 + 0.27 * swing)
+            }
+        }
+        if ((r.pack && travel) || armedRow !== undefined) target.z += (i ? 1 : -1) * (run ? 6 : 3) * swing
         if (rider && travel) {
             // Follow the bit with a soft elbow. Keep the lance closer to level.
             const rein = i === 0 || r.type === 'scout'
@@ -233,23 +310,37 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             target.z += 17 * absorb
             pitch -= absorb + (run ? 0.12 : 0)
         }
+        // Keep the butt outside the mount's shoulder and the rider's
+        // knee. Only the right arm moves, leaving the reins in the left.
+        if (i && r.lancer && lanceCarry) target.lerp(v(49, 183 + 18 * absorb, 46), lanceCarry)
         const mid =
-            !bow && (attacking || deliver || block || brace || (idle && r.pack) || travel)
-                ? bend(shoulder, elbow, hand, shoulder, target, elbow.clone().sub(shoulder))
+            !bow && (attacking || deliver || block || brace || (idle && r.pack) || travel || carry || (i && lanceCarry))
+                ? bend(
+                      shoulder, elbow, hand, shoulder, target,
+                      elbow.clone().sub(shoulder).lerp(v(i ? 13 : -13, -20, -24), carry),
+                  )
                 : elbow.clone()
         if (pose) {
-            const pole = i ? v(1, -0.5, -0.8) : v(-0.6, -1, 0)
+            const pole = i ? drawingElbow(drawFrame, raise) : v(-0.6, -1, -carry)
             bend(shoulder, elbow, hand, shoulder, target, pole, mid)
         }
-        const transform = (bone: number, m: T.Matrix4) => write(bone, chest.clone().multiply(m))
         transform(base, segment(shoulder, elbow, shoulder, mid))
         transform(base + 1, segment(elbow, hand, mid, target))
         if (pose) {
             const goal = i ? pose.hand : pose.grip
-            const grip = translation(goal).multiply(pose.rotation).multiply(translation(hand.clone().negate()))
+            const orientation = i && carry ? new T.Matrix4().makeRotationX(0.9 * carry) : pose.rotation
+            const grip = translation(goal).multiply(orientation).multiply(translation(hand.clone().negate()))
             transform(base + 2, bowSpace.clone().multiply(grip))
         } else {
-            const grip = move(hand, target).multiply(around(hand, pitch))
+            const grip = move(hand, target).multiply(around(hand, pitch, yaw))
+            if (i && lanceCarry) {
+                // Cancel the rider's pitch and roll even at a gallop.
+                const tilt = rider ? 0 : run ? 0.48 - 0.06 * swing : 0.028 * swing
+                const upright = new T.Quaternion().setFromAxisAngle(v(1, 0, 0), Math.atan(lanceSlope(rider)) - Math.PI / 2 + tilt)
+                const local = new T.Quaternion().setFromRotationMatrix(chest).invert().multiply(upright)
+                const turn = new T.Quaternion().slerp(local, lanceCarry)
+                grip.makeRotationFromQuaternion(turn).setPosition(target.clone().sub(hand.clone().applyQuaternion(turn)))
+            }
             transform(base + 2, grip)
             if (i && r.pennant !== undefined) {
                 const distance = lanceLength(rider) - 28
@@ -271,9 +362,11 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             : translation(pose.grip).scale(v(0, 0, 0))
         write(B.arrow, space.multiply(arrow))
     }
+    // The pelvis turns towards the leading leg, opposite the shoulders.
+    const pelvis = onFoot ? translation(shift).multiply(around(v(0, 88, 0), 0, 0.108 * wave, 0.016 * wave)) : back ?? torso
     const stride = (i: number, hip: P, joint: P, foot: P, bone: number) => {
         const hind = i >= 2
-        const root = point(hip, back ?? torso)
+        const root = point(hip, pelvis)
         const tip = foot.clone()
         let pitch = 0
         if (travel) {
@@ -286,17 +379,27 @@ function bakeRow(r: TroopRig, f: number, atlas: Uint16Array) {
             // During stance the root's forward travel cancels this displacement
             // exactly. Match its velocity at both ends of the return curve.
             const length = strideLength(rider, run, r.scale) / (METER * r.scale)
+            if (!rider) tip.x = hip.x + (i ? 1 : -1) * (run ? -2 : 0)
             tip.z = hip.z + length * (stance / 2 - cycle + smooth(swing))
             const lift = Math.sin(Math.PI * swing)
-            tip.y += lift * lift * (rider ? (run ? 38 : 24) : run ? 25 : 14)
-            pitch = Math.sin(tau * swing) * lift * (run ? 0.47 : 0.24)
+            if (rider) {
+                tip.y += lift * lift * (run ? 38 : 24)
+                pitch = Math.sin(tau * swing) * lift * (run ? 0.47 : 0.24)
+            } else {
+                // Match the guard's heel recovery. Delay the foot until the
+                // knee leads, without changing velocity at either contact.
+                const early = Math.cos(Math.PI * swing)
+                tip.z -= length * (run ? 0.94 : 0.46) * (swing * (1 - swing)) ** 2
+                tip.y += lift * lift * (run ? 28.5 + 14.8 * early : 8.9 + 4.3 * early)
+                pitch = lift * lift * (run ? 0.66 + 1.13 * early : 0.12 + 0.45 * early)
+            }
         } else if (attacking && !i && !rider) {
             const forward = smooth(clamp(strike / 4)) - smooth(clamp((strike - 9) / 6))
             tip.z += 12 * weight * forward
             tip.y += 5 * (pulse(strike, 0, 2, 4) + pulse(strike, 9, 12, 15))
         }
         const knee =
-            travel || !!idle || (attacking && !rider)
+            travel || !!idle || raising || (attacking && !rider)
                 ? bend(hip, joint, foot, root, tip, v(i % 2 ? 0.13 : -0.13, 0, hind ? -1 : 1))
                 : joint.clone().add(v(0, bob * 0.5, 0))
         write(bone, segment(hip, joint, root, knee))
@@ -346,6 +449,8 @@ function poseData() {
                 if (poseOwners[r.id * frames.end + f] !== r.id) continue
                 if (f < frames.fall || f >= frames.hit) bakeRow(r, f, data)
             }
+            const rows = armedGaits.get(r.id)
+            if (rows) for (const [i, row] of rows.entries()) bakeRow(r, frames.walk + 2 * i, data, row)
         }
         for (const r of troops) bakeFalls(data, bones, r.id * frames.end, r)
     }
@@ -387,10 +492,23 @@ export class TroopMotion {
         let frame = 0
         if (s.state === 'dead') return sampleFall(this, s, time, start, r.rider, offset)
         else if (age >= 0 && age < 0.36 && (blocked || s.swing <= 0.35)) {
-            const recoil = blocked ? frames.second : (s.impact?.side ?? 0) < 0 ? frames.leftHit : frames.hit
-            frame = recoil + Math.round((7 * age) / 0.36)
+            const key = Math.round((lastHitKey * age) / 0.36)
+            const left = (s.impact?.side ?? 0) < 0 && key > 0 && key < lastHitKey
+            frame = (blocked ? frames.second : left ? frames.leftHit : frames.hit) + key
+        } else if (!s.moving && !s.swing && s.weaponReady && s.weaponReady < 1 && (!r.bow || s.arrows > 0)) {
+            // The first part brings the bow up and reaches over the shoulder.
+            // Reuse the normal nock and draw keys for the rest of the first shot.
+            if (r.bow && s.weaponReady >= raiseFraction) {
+                aimRows(this, start, s.aim, s.weaponReady, true)
+                return
+            }
+            const t = (s.weaponReady / (r.bow ? raiseFraction : 1)) * (raiseEnd(r) - raiseStart(r) - 1)
+            frame = raiseStart(r) + Math.floor(t)
+            this.incline = start + frame + 1
+            this.blend = Math.fround(t % 1)
         } else if (r.bow && (s.swing >= 0.55 || (s.arrows > 0 && (s.swing > 0 || (!s.moving && combat))))) {
-            aimRows(this, start, s.aim, s.swing, s.arrows > 0)
+            // The 0.7 s cycle begins at release, including the final shot.
+            aimRows(this, start, s.aim, 1 - s.swing / 0.7, s.arrows > 0)
             return
         } else if (r.pack && s.task === 'deliver' && !s.moving) {
             const elapsed = Math.max(0, time - (s.deliveryStart ?? 0) - offset * 0.3)
@@ -414,22 +532,27 @@ export class TroopMotion {
             frame =
                 (s.task === 'demolish' ? frames.second : s.task === 'build' || close ? frames.extra : frames.strike) +
                 index
-        } else if (speed > 0.04 || s.moving) {
+        } else if (s.moving || (!combat && speed > 0.04)) {
             this.travelling = true
             const phase = gaitPhase(state, s, speed, r.rider, r.scale, offset)
             const run = state.running
-            const count = run ? 24 : 28,
-                first = run ? frames.run : frames.walk
+            const armed = (s.weaponReady ?? 0) >= 0.5 ? armedGaits.get(r.id) : undefined
+            const count = (run ? 24 : 28) / (armed ? 2 : 1)
+            const first = run ? frames.run : frames.walk
             // Round at the same precision as the pose stream. A full stride
             // can land a double-precision ulp short of the next cycle.
             const pose = Math.fround(phase * count)
             const index = pose === count ? 0 : Math.floor(pose)
-            frame = first + index
+            const next = (index + 1) % count
+            const base = armed ? (first - frames.walk) / 2 : start + first
+            this.row = armed ? armed[base + index]! : base + index
             if (interpolate) {
-                this.incline = start + first + ((index + 1) % count)
+                this.incline = armed ? armed[base + next]! : base + next
                 this.blend = pose - Math.floor(pose)
             }
-        } else if (combat && (r.type === 'infantry' || r.pike))
+            return
+        } else if (combat && (r.type === 'engineer' || r.lancer)) frame = frames.strike
+        else if (combat && (r.type === 'infantry' || r.pike))
             frame = frames.brace + ((Math.floor(time * 5) + s.id * 3) % 8)
         else return restRows(this, start, s, time, offset, detail)
         this.row = start + frame

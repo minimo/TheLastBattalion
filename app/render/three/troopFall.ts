@@ -17,7 +17,9 @@ type GuardFall = { Fall: { start: number; frames: number }; Falls: { start: numb
 // strike (64–79), block or build (120–135). Scouts also never deliver or
 // make a short strike (104–119). Use those 160 unplayed rows for the
 // reaction and buckle, leaving four landing keys per direction in 80–95.
-export const troopStride = 144
+// Twelve more keys per rig for bringing weapons to guard. Including the
+// contact rows, the texture still fits the 2048-row instance attribute.
+export const troopStride = 156
 const spare: number[] = []
 export const poseOwners = new Uint8Array(troopStride * troops.length)
 for (const r of troops) {
@@ -159,7 +161,7 @@ function footFall(pose: Matrix4[], r: TroopRig | undefined, d: number, k: number
         if (r.pack) pose[B.parcel] = chest
     } else {
         pose[0] = pelvis
-        pose[1] = pelvis.clone().multiply(pivot(v(-20, 93, 0), 0.54 * down, 0, (side === 1 ? 0.36 : -0.35) * down))
+        pose[1] = pelvis.clone().multiply(pivot(v(-20, 93, 9), 0.54 * down, 0, (side === 1 ? 0.36 : -0.35) * down))
         // The guard has a separate pelvis. Maintain the spine attachment.
         const spine = v(-0.5, 95, 0)
         place(spine, at(spine, pelvis), chest.setPosition(0, 0, 0))
@@ -185,7 +187,7 @@ function footFall(pose: Matrix4[], r: TroopRig | undefined, d: number, k: number
             top = side === sign
         const { hip, knee, ankle } = r?.legs[i] ?? {
             hip: v(sign * 10, 83, 0),
-            knee: v(sign * 16, 46, i ? -8 : 22),
+            knee: v(sign * 16, 46, i ? -8 : 17),
             ankle: v(sign * 16, 11, i ? -22 : 17),
         }
         const root = at(hip, r ? chest : pelvis)
@@ -389,7 +391,7 @@ export function bakeFalls(data: Uint16Array, bones: number, start: number, rig?:
                 // Settle the cloth with the body, including the shared fall rows.
                 pose[rig.hem] = chest
                 if (rig.pennant !== undefined) pose[rig.pennant] = pose[B.right + 2]!
-            }
+            } else pose[20] = pose[13]!
             const row = keyRow(start, d, k, guard)
             pose.forEach((matrix, bone) => {
                 for (let i = 0; i < 12; i++)

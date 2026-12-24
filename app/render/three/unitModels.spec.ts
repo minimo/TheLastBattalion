@@ -6,7 +6,7 @@ import { poseOwners, troopStride } from './troopFall'
 import { strideLength } from './troopGait'
 import { METER } from '../../game/dimensions'
 import { launchSocket, TroopMotion, troopPoses } from './troopMotion'
-import { releaseArrow } from './archery'
+import { raiseFraction, releaseArrow } from './archery'
 import type { Arrow, Soldier } from '../../types/game'
 
 const atlas = troopPoses()
@@ -188,6 +188,101 @@ describe('troop mesh and motion budgets', () => {
                 }
         }
     })
+    it.each([rigs.player.cavalry, rigs.cpu.cavalry])('$name carries the lance upright until combat', (r) => {
+        const axis = new T.Vector3(0, lanceSlope(true), 1)
+        const direction = (row: number) =>
+            transform(row, B.right + 2, axis).sub(transform(row, B.right + 2, new T.Vector3())).normalize()
+        for (let frame = 0; frame < 64; frame++)
+            expect(direction(r.id * troopStride + frame).y).toBeGreaterThan(0.999)
+        for (const vy of [0, 9, 20]) {
+            const s = soldier(r, { moving: vy > 0, vy, state: 'fight', attackTimer: 1, weaponReady: 1 })
+            const keys = vy === 0 ? 1 : vy === 9 ? 14 : 12
+            for (let i = 0; i < keys; i++) {
+                s.gait = i * strideLength(true, vy === 20, r.scale) / keys
+                movement.sample(r, s, 0)
+                expect(poseOwners[movement.row]).toBe(r.id)
+                if (s.moving) expect(poseOwners[movement.incline]).toBe(r.id)
+                expect(direction(movement.row).z).toBeGreaterThan(0.95)
+            }
+        }
+        movement.sample(r, soldier(r, { state: 'fight', attackTimer: 1, weaponReady: 0.5 }), 0)
+        const halfway = direction(movement.row).lerp(direction(movement.incline), movement.blend)
+        expect(halfway.y).toBeGreaterThan(0.6)
+        expect(halfway.z).toBeGreaterThan(0.5)
+    })
+    it('raises upright spears and horizontal bows into guard, nocking only after reaching the string', () => {
+        for (const army of [rigs.player, rigs.cpu]) {
+            const sample = (r: TroopRig, weaponReady: number, arrows = 1) => {
+                const state = weaponReady ? 'fight' : 'hold'
+                movement.sample(r, soldier(r, { state, weaponReady, arrows, attackTimer: 1 }), 0)
+                const { row, incline, blend } = movement
+                return (joint: number, p: T.Vector3) =>
+                    transform(row, joint, p).lerp(transform(incline, joint, p), blend)
+            }
+            const spear = new T.Vector3(0, lanceSlope(false), 1)
+            const up = new T.Vector3(0, 1, 0)
+            const origin = new T.Vector3()
+            const direction = (r: TroopRig, t: number, joint: number, axis: T.Vector3) => {
+                const at = sample(r, t)
+                return at(joint, axis).sub(at(joint, origin)).normalize()
+            }
+            expect(direction(army.pikeman, 0, B.right + 2, spear).y).toBeGreaterThan(0.999)
+            const halfway = direction(army.pikeman, 0.5, B.right + 2, spear)
+            expect(halfway.y).toBeGreaterThan(0.6)
+            expect(halfway.z).toBeGreaterThan(0.4)
+            expect(direction(army.pikeman, 1, B.right + 2, spear).z).toBeGreaterThan(0.95)
+            expect(Math.abs(direction(army.archer, 0, B.left + 2, up).y)).toBeLessThan(0.1)
+            expect(direction(army.archer, 1, B.left + 2, up).y).toBeGreaterThan(0.99)
+            for (const [t, arrows, visible] of [[0, 1, false], [0.45, 1, false], [0.8, 1, true], [1, 0, false]] as const) {
+                const at = sample(army.archer, t, arrows)
+                expect(at(B.arrow, origin).distanceTo(at(B.arrow, up)) > 0.9).toBe(visible)
+            }
+        }
+    })
+    it('recovers the heel behind the hip and drives the opposite arm forward on foot', () => {
+        for (const r of troops.filter((rig) => !rig.rider)) {
+            const landing = (run: boolean) => {
+                movement.sample(r, soldier(r, { moving: true, vy: run ? 15 : 6 }), 0)
+                const at = (bone: number, p: T.Vector3) =>
+                    transform(movement.row, bone, p.clone().multiplyScalar(r.scale)).divideScalar(r.scale)
+                const foot = at(B.hip + 5, r.legs[1]!.ankle)
+                const hand = at(B.right + 2, r.arms[1]!.hand)
+                const hip = at(B.hip + 3, r.legs[1]!.hip)
+                expect(foot.z).toBeLessThan(hip.z)
+                expect(hand.z).toBeGreaterThan(hip.z)
+                return { foot, hand }
+            }
+            const walk = landing(false), run = landing(true)
+            expect(run.foot.y - walk.foot.y).toBeGreaterThan(12)
+            if (r.bow) expect(run.hand.y - walk.hand.y).toBeGreaterThan(30)
+        }
+    })
+    it('keeps melee weapons raised when closing a gap without swapping the planted foot', () => {
+        for (const rig of [rigs.player.pikeman, rigs.cpu.pikeman, rigs.cpu.infantry]) {
+            for (const run of [false, true]) {
+                const s = soldier(rig, { moving: true, state: 'fight', vy: run ? 15 : 6 })
+                const keys = run ? 12 : 14
+                for (let i = 0; i < keys; i++) {
+                    s.gait = i * strideLength(false, run, rig.scale) / keys
+                    s.weaponReady = 0
+                    movement.sample(rig, s, 0)
+                    const march = movement.row
+                    s.weaponReady = 1
+                    movement.sample(rig, s, 0)
+                    const combat = movement.row
+                    expect(poseOwners[combat]).toBe(rig.id)
+                    expect(poseOwners[movement.incline]).toBe(rig.id)
+                    const hand = rig.arms[1]!.hand.clone().multiplyScalar(rig.scale)
+                    expect(transform(combat, B.right + 2, hand).y).toBeGreaterThan(transform(march, B.right + 2, hand).y)
+                    for (const [j, leg] of rig.legs.entries()) {
+                        const ankle = leg.ankle.clone().multiplyScalar(rig.scale)
+                        const bone = B.hip + 3 * j + 2
+                        expect(transform(combat, bone, ankle)).toEqual(transform(march, bone, ankle))
+                    }
+                }
+            }
+        }
+    })
     it('winds up before damage and plants the leading foot before contact', () => {
         for (const r of troops.filter(
             (r) => r.pike || r.type === 'infantry' || r.type === 'engineer' || r.type === 'cavalry',
@@ -214,6 +309,36 @@ describe('troop mesh and motion budgets', () => {
             expect(sample(0.315)).toBeLessThan(impact)
             expect(transform(movement.row, B.hip + 2, new T.Vector3()).distanceTo(planted)).toBeLessThan(0.001)
             expect(sample(0.001)).toBeCloseTo(rest, 2)
+        }
+    })
+    it.each([rigs.player.archer, rigs.cpu.archer])('$name keeps the drawing elbow outside through pickup, draw and reload', (r) => {
+        for (const aim of [0, 0.55, 1.08, Math.PI / 2]) {
+            let previous: T.Quaternion | undefined
+            const check = (weaponReady: number, swing = 0) => {
+                const s = soldier(r, { state: weaponReady ? 'fight' : 'hold', aim, weaponReady, swing })
+                movement.sample(r, s, 0)
+                const { row, incline, blend } = movement
+                const at = (joint: number, p: T.Vector3) => {
+                    const bind = p.clone().multiplyScalar(r.scale)
+                    return transform(row, joint, bind).lerp(transform(incline, joint, bind), blend)
+                }
+                for (const [i, { shoulder, elbow, hand }] of r.arms.entries()) {
+                    const bone = i ? B.right : B.left
+                    const root = at(B.chest, shoulder), mid = at(bone, elbow), palm = at(bone + 2, hand)
+                    if (i) expect(mid.x).toBeGreaterThan(root.x)
+                    expect(root.distanceTo(mid)).toBeCloseTo(shoulder.distanceTo(elbow) * r.scale, 2)
+                    expect(mid.distanceTo(palm)).toBeCloseTo(elbow.distanceTo(hand) * r.scale, 2)
+                }
+                // A sleeve can spin even when both joint positions look correct.
+                const index = ((blend > 0.5 ? incline : row) * bones + B.right) * 12
+                const m = new T.Matrix4().fromArray([...rows.slice(index, index + 12), 0, 0, 0, 1]).transpose()
+                const rotation = new T.Quaternion().setFromRotationMatrix(m).normalize()
+                if (previous) expect(previous.angleTo(rotation)).toBeLessThan(Math.PI / 4)
+                previous = rotation
+            }
+            for (let i = 0; i < 11; i++) check(raiseFraction * i / 11)
+            for (let i = 6; i <= 11; i++) check(i / 11)
+            for (let i = 0; i <= 11; i++) check(1, 0.7 * (1 - i / 11))
         }
     })
     it('keeps the nock, fingers, both strings and projectile together through high and low releases', () => {
@@ -311,6 +436,14 @@ describe('troop mesh and motion budgets', () => {
     })
     it('turns away from the hit side and raises shields only on guarded hits', () => {
         for (const r of troops) {
+            for (const time of [2, 2.35]) {
+                const endpoint = (side: number) => {
+                    movement.sample(r, soldier(r, { impact: { side, time: 2, shield: false } }), time)
+                    expect(poseOwners[movement.row]).toBe(r.id)
+                    return movement.row
+                }
+                expect(endpoint(-1)).toBe(endpoint(1))
+            }
             const sample = (side: number, shield = false) => {
                 movement.sample(r, soldier(r, { impact: { side, time: 2, shield } }), 2.1)
                 return transform(movement.row, B.head, r.neck.clone().multiplyScalar(r.scale))

@@ -42,6 +42,8 @@ export class GuardMotion {
         } else if (age >= 0 && age < (block ? 0.38 : 0.55) && (block || s.swing <= 0.35)) {
             const clip = block ? clips.Block : (s.impact?.side ?? 0) > 0 ? clips.HitRight : clips.Hit
             this.row = clip.start + Math.round((clip.frames * age) / (block ? 0.38 : 0.55))
+        } else if (!s.moving && !s.swing && s.weaponReady && s.weaponReady < 1) {
+            this.row = Math.fround(clips.Draw.start + clips.Draw.frames * s.weaponReady)
         } else if (s.swing > 0 || (combat && !s.moving && s.attackTimer > 0 && s.attackTimer <= windup)) {
             const clip = (s.crowding ?? 0) >= 0.45 ? clips.CloseStrike : clips.Strike
             const frame =
@@ -52,7 +54,8 @@ export class GuardMotion {
         } else if (s.moving) {
             this.travelling = true
             const phase = gaitPhase(state, s, s.vx * s.vx + s.vy * s.vy, false, 0.01, offset)
-            const name = state.running ? 'Run' : 'Walk'
+            const gait = state.running ? 'Run' : 'Walk'
+            const name = (s.weaponReady ?? 0) >= 0.67 ? (`Armed${gait}` as const) : gait
             // The last row duplicates the first. Keep the fractional frame
             // in guardRoot.w so slope and time can be blended independently.
             const clip = clips[name]
@@ -68,9 +71,9 @@ export class GuardMotion {
                 this.blend = Math.fround(Math.min(1, Math.abs(grade) / slope10))
             }
         } else if (combat) {
-            // Breathe in a low guard. Reserve the full shield raise for an actual block.
-            const phase = (Math.floor(time * 5) + s.id * 3) % 8
-            this.row = clips.Block.start + 5 + Math.abs(phase - 4)
+            // Keep the sword drawn and breathe behind a partially raised shield.
+            const phase = (time * 3 + s.id * 3) % 8
+            this.row = Math.fround(clips.Block.start + 5 + Math.abs(phase - 4))
         } else restRows(this, clips.Rest.start, s, time, offset, detail)
     }
 }

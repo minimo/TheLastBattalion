@@ -744,6 +744,10 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
             )
             if (!tiny) {
                 const { x, y, z } = shoulder
+                // The shoulder cap is strapped to the tunic. The sleeve
+                // can rotate beneath it while reaching for an arrow.
+                const sleeve = bone
+                if (bow) bone = B.chest
                 const width = (heavy ? 12.7 : 10.4) * buildWidth
                 const pad: Ring[] = [
                     [x + s * 3, y - 11, z, width, heavy ? 13 : 11.5],
@@ -790,6 +794,7 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                         )
                     }
                 }
+                bone = sleeve
                 if (near) {
                     rod(
                         shoulder.clone().lerp(elbow, 0.4),

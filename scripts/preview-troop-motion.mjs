@@ -15,11 +15,13 @@ const bundle = await build({
             import { guardModel } from './app/render/three/guardModel'
             import { rigs } from './app/render/three/troopRig'
             import { strideLength } from './app/render/three/troopGait'
+            import { prepareDuration } from './app/game/weapon'
+            import { contactTime, previewWeapon } from './app/render/three/weaponPreview'
             import { METER } from './app/game/dimensions'
             import { createArrowGeometry } from './app/render/three/unitModels'
             import { launchSocket } from './app/render/three/troopMotion'
             import { launchWidth } from './app/render/three/archery'
-            window.studio = {T, createArrowGeometry, launchSocket, launchWidth, RoomEnvironment, OrbitControls, createTroopRenderer, createArmyVisibility, guardModel, rigs, strideLength, METER}
+            window.studio = {T, prepareDuration, contactTime, previewWeapon, createArrowGeometry, launchSocket, launchWidth, RoomEnvironment, OrbitControls, createTroopRenderer, createArmyVisibility, guardModel, rigs, strideLength, METER}
         `,
     },
     bundle: true,
@@ -30,7 +32,7 @@ const bundle = await build({
 
 async function player(assets) {
     const {
-        T,
+        T, prepareDuration, contactTime, previewWeapon,
         RoomEnvironment,
         OrbitControls,
         launchSocket,
@@ -111,6 +113,8 @@ async function player(assets) {
         mode,
         stride,
         duration,
+        prepare,
+        contact,
         clock = 0,
         playing = true,
         dirty = true
@@ -118,8 +122,11 @@ async function player(assets) {
         const falling = mode.startsWith('death')
         const z = falling ? 0 : rig.pike || rig.type === 'cavalry' ? 3 : 0
         const distance = Math.max(rig.height * (falling ? 3.3 : 2.2), (rig.rider || rig.pike ? 33 : 19) / camera.aspect)
-        controls.target.set(0, rig.height * (falling ? .32 : .49), z)
-        camera.position.set(distance * Math.sin(angle), rig.height * (falling ? .32 : .49) + distance * (falling ? .5 : .115), z + distance * Math.cos(angle))
+        const upright = (rig.pike || rig.lancer) && !falling
+        const target = rig.height * (falling ? .32 : upright ? .87 : .49)
+        const range = upright ? Math.max(distance, rig.height * 3.6) : distance
+        controls.target.set(0, target, z)
+        camera.position.set(range * Math.sin(angle), target + range * (falling ? .5 : .115), z + range * Math.cos(angle))
         controls.update()
     }
     function resize() {
@@ -162,9 +169,11 @@ async function player(assets) {
         radius = !moving || turn < 0 ? 0 : (turn % 2 ? 1 : -1) * size * METER
         seek = true
         stride = moving ? strideLength(rig.rider, run, rig.scale) : 0
+        prepare = ['attack', 'close'].includes(mode) ? prepareDuration(rig) : 0
+        contact = prepare ? contactTime(rig) : 0.2
         duration = moving ? stride / (rig.rider ? (run ? 20 : 9) : run ? 15 : 6)
             : falling ? 2.4 : mode === 'idle' ? 12.8 : mode === 'tired' ? 2
-            : mode === 'deliver' ? 1.6 : rig.bow ? 0.9 : 0.65
+            : mode === 'deliver' ? 1.6 : contact + (rig.bow ? 0.7 : 0.45)
         s = {
             id: 1,
             owner,
@@ -185,7 +194,7 @@ async function player(assets) {
         }
         el('impact').disabled = moving
         const notes = {
-            idle: '呼吸・重心移動・左右の警戒', tired: '疲労時の前傾と息継ぎ',
+            idle: rig.id < 0 ? '納刀して待機' : rig.pike || rig.lancer ? '槍を立てて待機' : rig.bow ? '弓を横に携えて待機' : '呼吸・重心移動・左右の警戒', tired: '疲労時の前傾と息継ぎ',
             close: '密集時の攻撃', build: '建設・修理', demolish: '解体', deliver: '腰袋を取る → 手渡す',
             block: '盾受け', hit: '右から被弾', hitLeft: '左から被弾',
         }
@@ -193,7 +202,9 @@ async function player(assets) {
         el('note').textContent = moving
             ? '1周期 ' + (stride / METER).toFixed(2) + ' m　／　1マス 25 cm'
             : falling ? (rig.rider ? '乗騎と共に横転' : '被弾 → 転倒 → 静止') : notes[mode] ?? (rig.bow
-              ? '弓を引く → 発射 → つがえる'
+              ? '弓を起こす → 矢をつがえる → 引き絞る → 発射'
+              : rig.id < 0 ? '抜剣 → 構え → 斬撃 → 構えに戻る'
+              : rig.pike || rig.lancer ? '槍を倒す → 構え → 突き → 構えに戻る'
               : '振りかぶり → 命中 → 振り抜き → 復帰')
         if (reset) resetView(1.27)
         dirty = true
@@ -222,8 +233,11 @@ async function player(assets) {
             s.state = 'hold'
             s.impact = {time: start + 0.1, side: mode === 'hitLeft' ? -1 : 1, shield: mode === 'block'}
         }
-        s.attackTimer = striking ? 0.2 - t * duration : 1
-        s.swing = s.attackTimer <= 0 ? Math.max(0, duration * (1 - t)) : 0
+        if (prepare) previewWeapon(s, t * duration, false)
+        else {
+            s.attackTimer = striking ? contact - t * duration : 1
+            s.swing = s.attackTimer <= 0 ? Math.max(0, duration * (1 - t)) : 0
+        }
         const y = surface(s.x, s.y)
         group.position.set(-s.x, -y, -s.y)
         if (steps.visible) steps.position.z = -((s.y + .127 * METER) % tread)
@@ -292,7 +306,7 @@ async function player(assets) {
     el('impact').onclick = () => {
         play(false)
         const key = mode.startsWith('death') ? 1.65 : mode === 'idle' ? 4.8 : mode === 'tired' ? 1.5
-            : mode === 'deliver' ? 0.95 : ['block', 'hit', 'hitLeft'].includes(mode) ? 0.21 : 0.2
+            : mode === 'deliver' ? 0.95 : ['block', 'hit', 'hitLeft'].includes(mode) ? 0.21 : contact
         clock = (key + 1e-8) / duration
     }
     let last = performance.now()

@@ -23,7 +23,7 @@ for (let i = 0; i < position.count; i++) {
     const name = bones[skinIndex.getX(i)].name
     const sum = skinWeight.getX(i) + skinWeight.getY(i) + skinWeight.getZ(i) + skinWeight.getW(i)
     assert.ok(Math.abs(sum - 1) < 1e-4)
-    if (name === 'HandR' && position.getY(i) > tip) {
+    if (name === 'Sword' && position.getY(i) > tip) {
         tip = position.getY(i)
         blade = i
     }
@@ -34,6 +34,7 @@ const get = (i) => mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorl
 const at = (name) => scene.getObjectByName(name).getWorldPosition(new Vector3())
 const durations = {
     Idle: 150,
+    Draw: 36,
     Walk: 60,
     Run: 31,
     Strike: 39,
@@ -46,7 +47,7 @@ const durations = {
     RunDown: 31,
 }
 assert.deepEqual(animations.map((c) => c.name).sort(), Object.keys(durations).sort())
-assert.equal(bones.length, 20)
+assert.equal(bones.length, 21)
 assert.equal(mesh.geometry.index.count, 5368 * 3)
 const shieldIndex = bones.findIndex((b) => b.name === 'HandL')
 const shield = []
@@ -60,6 +61,7 @@ assert.ok(shield.length > 100)
 const bladeLength = new Vector3().fromBufferAttribute(position, blade).distanceTo(new Vector3(0.3424, 1.16, 0.2438))
 for (const clip of animations) {
     assert.ok(Math.abs(clip.duration - durations[clip.name] / 60) < 0.00001)
+    let drift = 0
     const hits = [],
         intrusions = new Set()
     let start
@@ -83,6 +85,14 @@ for (const clip of animations) {
         mixer.setTime(t * clip.duration)
         scene.updateMatrixWorld(true)
         mesh.skeleton.update()
+        if (walking && f === 0) {
+            // Left foot lands with the opposite hand forward. The rear
+            // heel recovers early and the elbow stays bent when running.
+            const arm = at('ArmR'), hand = at('HandR'), heel = at('BootR')
+            assert.ok(hand.z > arm.z + 0.15 && heel.z < at('ThighR').z, clip.name + ' arm swing')
+            assert.ok(running ? heel.dot(floor) > 0.22 : heel.dot(floor) < 0.12, clip.name + ' heel')
+            assert.ok(running ? arm.y - hand.y < 0.25 : arm.y - hand.y > 0.35, clip.name + ' elbow')
+        }
         const inv = new Matrix4().fromArray(mesh.skeleton.boneMatrices, 16 * shieldIndex).invert()
         for (const [name, ids] of Object.entries(items)) {
             let low = Infinity
@@ -110,7 +120,7 @@ for (const clip of animations) {
             }
             if (walking && (name === 'BootL' || name === 'BootR')) {
                 const phase = (t + (name === 'BootL' ? 0 : 0.5)) % 1
-                const stance = running ? 0.36 : 0.6
+                const stance = running ? 0.36 : 0.54
                 if (phase < stance) {
                     const foot = at(name)
                     const z = foot.y * Math.sin(slope) + foot.z * Math.cos(slope)
@@ -120,13 +130,15 @@ for (const clip of animations) {
             }
         }
         if (!f) start = Float32Array.from(mesh.skeleton.boneMatrices)
-        if (f === steps && clip.name !== 'Fall') {
+        if (f === steps && !['Fall', 'Draw'].includes(clip.name)) {
             const delta = Math.max(...mesh.skeleton.boneMatrices.map((v, i) => Math.abs(v - start[i])))
             assert.ok(delta < 0.0001, clip.name + ' loop ' + delta)
         }
-        const sword = at('HandR'),
+        const sword = at('Sword'),
             end = get(blade).clone()
         assert.ok(Math.abs(sword.distanceTo(end) - bladeLength) < 0.001, 'Grip drift')
+        if (!walking && clip.name !== 'Idle' && (clip.name !== 'Draw' || t >= 0.28))
+            drift = Math.max(drift, sword.distanceTo(at('HandR')))
         sword.applyMatrix4(inv)
         const line = new Ray(sword, end.applyMatrix4(inv).sub(sword).normalize())
         if (
@@ -159,6 +171,9 @@ for (const clip of animations) {
         (maxSlip * 1000).toFixed(2),
         (maxAir * 1000).toFixed(2),
     )
+    // At 240 Hz, the independent blade and articulated arm interpolate
+    // differently between Blender's 120 Hz keys during the fastest slash.
+    assert.ok(drift < 0.003, clip.name + ' grip drift ' + drift)
     assert.equal(hits.length, 0, clip.name + ' blade crosses shield at sample ' + hits[0])
     assert.ok(lowest > -0.002 && maxAir < 0.002 && maxSlip < 0.001, clip.name + ' ground')
     assert.equal(intrusions.size, 0, clip.name + ' shield overlap: ' + [...intrusions].join(', '))

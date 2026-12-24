@@ -235,7 +235,7 @@ canvas{display:block;min-height:0;width:100%;height:100%;cursor:grab;touch-actio
 footer{padding:14px 4vw 16px}.row+.row{margin-top:12px}.row input{flex:1;min-width:60px;accent-color:#dbba7c}output{font-variant-numeric:tabular-nums;color:#e5c385}#play{min-width:86px}#event{color:#e5c385}aside{margin-left:auto;color:#adbbb9;font-size:12px}
 @media(max-width:650px){button,select{padding:6px 8px}header,footer{padding:10px 3vw}aside{display:none}body{font-size:12px}#play{min-width:64px}}
 </style><header><h1><small>THE LAST BATTALION</small>重装剣盾兵　動作確認</h1><nav>
-${Object.entries({ Idle: '待機', Walk: '行軍', Run: '走行', Strike: '斬撃', Block: '防御', Hit: '被弾', Fall: '戦死' })
+${Object.entries({ Idle: '待機', Draw: '抜剣', Walk: '行軍', Run: '走行', Strike: '斬撃', Block: '防御', Hit: '被弾', Fall: '戦死' })
     .map(([id, label]) => '<button data-mode="' + id + '">' + label + '</button>')
     .join('')}
 </nav></header><canvas id="stage"></canvas>
@@ -268,7 +268,7 @@ try {
     await page.selectOption('#speed', '.25')
     await page.locator('#seek').fill('480')
     await page.click('[data-angle="1"]')
-    for (const mode of ['Walk', 'Run', 'Idle', 'Strike', 'Block', 'Hit', 'Fall']) {
+    for (const mode of ['Walk', 'Run', 'Idle', 'Draw', 'Strike', 'Block', 'Hit', 'Fall']) {
         await page.click('[data-mode=' + mode + ']')
         if (mode === 'Walk' || mode === 'Run') {
             for (const slope of ['10', '-10', '0']) await page.selectOption('#slope', slope)

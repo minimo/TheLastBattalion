@@ -31,8 +31,7 @@ def smooth(t):
 def pulse(t, a, b, c):
     return smooth((t-a)/(b-a)) * smooth((c-t)/(c-b))
 
-# Motion data is sampled on this skeleton before export. Grip and hand share
-# a transform, so the blade and the shield cannot slip out of a fist.
+# Bind coordinates for the armour, weapon and hand targets.
 hips = V((0,.83,0))
 spine = V((-.005,.95,0))
 neck = V((-.032,1.39,.088))
@@ -42,8 +41,10 @@ def bone(name, parent, start, end):
     bones[name] = (parent, V(start), V(end))
 
 bone('Pelvis',None,hips,spine)
-scabbard=V((-.20,.93,0))
-bone('Scabbard','Pelvis',scabbard,(-.35,.36,-.36))
+scabbard=V((-.20,.93,.09))
+sheath_axis=V((-.24,-.76,-.60)).normalized()
+blade=V((.19,.81,.55)).normalized()
+bone('Scabbard','Pelvis',scabbard,scabbard+.76*sheath_axis)
 bone('Chest','Pelvis',spine,neck)
 bone('Neck','Chest',neck,head)
 bone('Helm','Neck',head,(-.034,1.75,.096))
@@ -54,7 +55,7 @@ cloth = {name:[] for name in ('Mantle','Fold','Hem')}
 sides = [(-1,'L'),(1,'R')]
 for s, side in sides:
     hip = V((.10*s,.83,0))
-    knee = V((.16*s,.46,.22 if s<0 else -.08))
+    knee = V((.16*s,.46,.17 if s<0 else -.08))
     ankle = V((.16*s,.11,.17 if s<0 else -.22))
     shoulder = V((.22*s-.026,1.31,-.07*s+.035))
     elbow = V((.31*s-.011,1.04,.055-.07*s))
@@ -65,6 +66,10 @@ for s, side in sides:
     bone('Arm'+side,'Chest',shoulder,elbow)
     bone('Forearm'+side,'Arm'+side,elbow,grip)
     bone('Hand'+side,'Forearm'+side,grip,grip+V((0,0,.08)))
+
+# A separate root lets the blade follow the belt until the fingers close.
+hilt=bones['HandR'][1]
+bone('Sword',None,hilt,hilt+blade*.81)
 
 bpy.ops.object.select_all(action='DESELECT')
 bpy.ops.object.armature_add(enter_editmode=True)
@@ -107,7 +112,9 @@ def weights(obj, y):
             return 'Shin'+side,'Thigh'+side,.45
         return 'Shin'+side,'Thigh'+side,smooth((y-.42)/.08)
     side = 'L' if key in ('shield','shieldArm') else 'R'
-    if key in ('shield','sword') or label in ('Gauntlet','Thumb','Knuckle'):
+    if key=='sword':
+        return 'Sword',None,0
+    if key=='shield' or label in ('Gauntlet','Thumb','Knuckle'):
         return 'Hand'+side,None,0
     if label in ('Cuff','Vambrace'):
         return 'Forearm'+side,None,0
@@ -121,7 +128,26 @@ for part in parts:
     for v in part.data.vertices:
         a,b,w = weights(part,v.co.z)
         # Fit the wearable pieces to the rest skeleton before skinning.
-        # Blender local -Y is forward. The sword and shield stay untouched.
+        # Remove the armour's height-dependent lean from the rigid weapon.
+        # Align the closed fingers to the straight grip, thumb by the guard.
+        if a in ('HandR','Sword'):
+            pt=to_game @ v.co
+            pt-=V((-.034,0,.046))*min(1,max(0,(pt.y-.85)/.6))
+            pt-=V((.36,1.16,.22))
+            if a=='HandR':
+                pt=V((0,1,0)).rotation_difference(blade) @ pt
+            v.co=to_blender @ (hilt+pt)
+        if a=='Scabbard':
+            pt=to_game @ v.co
+            pt-=V((-.034,0,.046))*min(1,max(0,(pt.y-.85)/.6))
+            shaft=V((-.14,-.54,-.33))
+            offset=pt-V((-.20,.93,-.01))
+            along=offset.dot(shaft)/shaft.length_squared
+            radial=shaft.rotation_difference(sheath_axis) @ (offset-shaft*along)
+            v.co=to_blender @ (scabbard+.735*along*sheath_axis+1.12*radial)
+        if a=='ShinL':
+            v.co.y+=.05*max(0,1-abs(v.co.z-.46)/(.37 if v.co.z>.46 else .35))
+
         if a=='Helm':
             v.co.x=-.034+.94*(v.co.x+.034)
         elif a.startswith('Shin'):
@@ -150,15 +176,17 @@ body.parent = rig
 body.modifiers.new('Skeleton','ARMATURE').object = rig
 assert all(abs(sum(g.weight for g in v.groups)-1)<.0001 for v in body.data.vertices)
 
-# A planted sole moves backward at exactly the rate of travel. The returning
-# foot follows a cubic with matching endpoint velocities and toe clearance.
+# Keep the foot behind the hip while the heel rises, then lead with the
+# knee. The delay and the lift both vanish with zero speed at each end.
 def stride(t,side,run,slope):
-    length, stance, lift = (1.95,.36,.245) if run else (1.24,.60,.145)
+    length, stance = (1.95,.36) if run else (1.24,.54)
     p=(t+(0 if side=='L' else .5))%1
     u=max(0,(p-stance)/(1-stance))
-    z=length*(stance/2-p+smooth(u))
-    height=lift*sin(pi*u)**2
-    roll=sin(tau*u)*sin(pi*u)*(.53 if run else .29)
+    delay=(.94 if run else .46)*(u*(1-u))**2
+    z=length*(stance/2-p+smooth(u)-delay)
+    arc,early=sin(pi*u)**2,cos(pi*u)
+    height=arc*(.285+.148*early if run else .089+.043*early)
+    roll=arc*(.66+1.13*early if run else .12+.48*early)
     angle=rot(-slope+roll)
     x=(-1 if side=='L' else 1)*(.093 if run else .113)
     return rot(-slope) @ V((x,.11+height,z)), angle
@@ -189,17 +217,24 @@ def reach_limit(side, goal, pelvis, shift, margin):
     reach=(hip-knee).length+(knee-ankle).length-margin
     return delta.y+shift.y+sqrt(max(0,reach**2-delta.x**2-delta.z**2))
 
+def weight_transfer(t,run):
+    # Hips follow the leading leg while weight passes over the planted boot.
+    phase=t*tau+(.35 if run else -.10)
+    return cos(phase),-(.016 if run else .027)*sin(phase)
+
 def gait_heights(run, slope, frames):
     # Plan the whole cycle before solving knees. Clamping the pelvis at
     # individual frames made the helmet and shield snap at full extension.
     heights, limits = [], []
+    # Reserve extra extension for the downhill boot on grades beyond the baked slope.
+    margin=.016 if run and slope else .006
     for i in range(frames):
         t=i/frames
-        wave=cos(t*tau)
-        pelvis=rot(0,.065*wave,.028*wave)
-        shift=V((-.027*sin(t*tau),0,0))
-        heights.append(-.078+.030*cos(2*tau*(t-.43)) if run else -.038-.021*cos(2*tau*(t-.05)))
-        limits.append(min(reach_limit(side, stride(t,side,run,slope)[0], pelvis, shift, .014)
+        wave,x=weight_transfer(t,run)
+        pelvis=rot(0,.108*wave,.016*wave)
+        shift=V((x,0,0))
+        heights.append(-.067+.029*cos(2*tau*(t-.425)) if run else -.005-.035*cos(2*tau*(t-.028)))
+        limits.append(min(reach_limit(side, stride(t,side,run,slope)[0], pelvis, shift, margin)
                           for _,side in sides))
     # Spread each required dip across neighbouring frames, including the
     # loop boundary. Each pass clears at least one constraint permanently.
@@ -211,10 +246,93 @@ def gait_heights(run, slope, frames):
             heights[i]-=drop*exp(-6*sin(pi*(i-peak)/frames)**2)
     return heights
 
+def turn_between(a,b):
+    return a.rotation_difference(b).to_matrix().to_4x4()
+
+def blend_turn(a,b,u):
+    return a.to_quaternion().slerp(b.to_quaternion(),u).to_matrix().to_4x4()
+
+def reach(m,side,goal,wrist,settle):
+    _,shoulder,elbow=bones['Arm'+side]
+    grip=bones['Hand'+side][1]
+    start=m['Chest'] @ shoulder
+    a,b=(elbow-shoulder).length,(grip-elbow).length
+    delta=goal-start
+    d=delta.length
+    assert d<a+b, (side,d,a+b,goal)
+    axis=delta.normalized()
+    pole=V((.56 if side=='R' else -.56,-1,-.95))
+    # Match the authored elbow at the seam with Strike and Block.
+    if settle:
+        guard_elbow=m['Arm'+side] @ elbow
+        pole=pole.lerp((guard_elbow-start).normalized(),settle)
+    along=(a*a+d*d-b*b)/(2*d)
+    mid=start+axis*along+(pole-axis*axis.dot(pole)).normalized()*sqrt(max(0,a*a-along*along))
+    m['Arm'+side]=T(start) @ turn_between(elbow-shoulder,mid-start) @ T(-shoulder)
+    m['Forearm'+side]=T(mid) @ turn_between(grip-elbow,goal-mid) @ T(-elbow)
+    m['Hand'+side]=T(goal) @ wrist @ T(-grip)
+
+def travelling_arms(m,run,wave):
+    base=m['Chest']
+    # Swing the upper arm from the shoulder. A bent elbow brings the
+    # gauntlet towards the breastplate on the forward running stroke.
+    upper=(-.38+.70*wave) if run else (-.23+.43*wave)
+    fore=(1.31+.70*wave) if run else (.42+.47*wave)
+    _,shoulder,elbow=bones['ArmR']
+    arm=V((.35,-cos(upper),sin(upper))).normalized()*(elbow-shoulder).length
+    forearm=V((-.16*wave,-cos(fore),sin(fore))).normalized()*(hilt-elbow).length
+    mid=shoulder+arm
+    goal=base @ (mid+forearm)
+    m['ArmR']=base @ around(shoulder,turn_between(elbow-shoulder,arm))
+    m['ForearmR']=base @ T(mid) @ turn_between(hilt-elbow,forearm) @ T(-elbow)
+    relaxed=base.to_3x3().to_4x4() @ rot(1.15-fore,0,.12)
+    m['HandR']=T(goal) @ relaxed @ T(-hilt)
+    m['Sword']=m['Scabbard'] @ T(scabbard) @ turn_between(blade,sheath_axis) @ T(-.08*blade) @ T(-hilt)
+    target=base @ V((-.408,1.035-.037*wave,.245-.092*wave) if run else (-.408,.92-.023*wave,.18-.09*wave))
+    reach(m,'L',target,rot(.06*wave,-.84 if run else -1.05,0),0)
+
+def carry(m,progress):
+    # Draw along the scabbard axis. Tip the scabbard outward while pulling,
+    # then rotate the freed blade beyond the right knee into guard.
+    take=smooth(progress/.28)
+    pull=smooth((progress-.28)/.39)
+    free=smooth((progress-.67)/.33)
+    belt=m['Scabbard']
+    angle=turn_between(sheath_axis,V((-.72,-.54,-.44)))
+    belt=belt @ around(scabbard,blend_turn(M.Identity(4),angle,pull*(1-free)))
+    m['Scabbard']=belt
+    base=m['Chest']
+    goal=base @ V((.32,.78,.04))
+    relaxed=base.to_3x3().to_4x4() @ rot(.87,0,.16)
+    axis=turn_between(blade,sheath_axis)
+    sword=belt @ T(scabbard) @ axis @ T(blade*(-.08-.75*pull)) @ T(-hilt)
+    wrist=sword.to_3x3().to_4x4()
+    palm=goal.lerp(sword @ hilt,take)
+    palm.z+=.18*sin(pi*take)
+    if progress>.67:
+        full=angle @ axis
+        palm=(scabbard-.83*(full @ blade)).lerp(m['HandR'] @ hilt,free)
+        palm.x+=.08*sin(pi*free)
+        palm.z+=.07*sin(pi*free)
+        pivot=turn_between(blade,V((.21,-.72,.66)))
+        end=m['HandR'].to_3x3().to_4x4()
+        wrist=blend_turn(full,pivot,2*free) if free<.5 else blend_turn(pivot,end,2*free-1)
+    reach(m,'R',palm,blend_turn(relaxed,wrist,take),free)
+    m['Sword']=sword if progress<.28 else m['HandR']
+    # Carry the shield outside the left leg, clearing the hand at the belt.
+    target=base @ V((-.408,.92,.18))
+    target.x-=.085*take
+    target=target.lerp(m['HandL'] @ bones['HandL'][1],free)
+    reach(m,'L',target,blend_turn(rot(0,-1.05,0),m['HandL'],free),free)
+
 def pose(kind,t,slope,rise):
     move=kind in ('Walk','Run')
     run=kind=='Run'
-    wave=cos(t*tau) if move else 0
+    draw=t if kind=='Draw' else 0 if move or kind=='Idle' else 1
+    relaxed=1-smooth(draw)
+    if not move:
+        rise=.035*relaxed
+    wave,x=weight_transfer(t,run) if move else (0,0)
     breath=sin(t*tau) if kind=='Idle' else 0
     # Strike contacts at .20 s and recovers during the .45 s game clock.
     wind=pulse(t,0,6/39,12/39) if kind=='Strike' else 0
@@ -224,17 +342,21 @@ def pose(kind,t,slope,rise):
     recoil=pulse(t,0,.23,1) if kind=='Hit' else 0
     down=smooth(t/.64) if kind=='Fall' else 0
     fall=smooth((t-.28)/.68) if kind=='Fall' else 0
-    turn=.065*wave+.16*wind-.16*hit-.18*follow+.09*recoil
-    shift=V((-.027*sin(t*tau) if move else -.024*brace,
+    turn=.108*wave+.16*wind-.16*hit-.18*follow+.09*recoil
+    shift=V((x-.024*brace,
              rise-.038*hit-.06*brace-.028*recoil-.50*down-.087*fall,
              .083*hit+.045*follow-.055*wind-.055*recoil-.21*down-.09*fall))
-    pelvis=rot(-.78*fall,turn,.028*wave)
+    pelvis=rot(-.78*fall,turn,.016*wave)
     targets={}
     for s,side in sides:
         if move:
             targets[side]=stride(t,side,run,slope)
         else:
             foot=bones['Boot'+side][1].copy()
+            if relaxed:
+                step=smooth((draw-(.05 if s<0 else .47))/.42)
+                foot=V((s*.125,.11,-s*.045)).lerp(foot,step)
+                foot.y+=.045*sin(pi*step)
             if side=='L':
                 if kind=='Strike':
                     # Move the leading foot only while it is in the air.
@@ -248,15 +370,15 @@ def pose(kind,t,slope,rise):
     m={'Pelvis':T(shift) @ around(hips,pelvis)}
     for s,side in sides:
         leg(m,side,*targets[side])
-    lean=(.18 if run else .045 if move else 0)+.014*breath+.105*hit+.08*brace-.28*recoil-1.20*fall
-    twist=-.15*wave+.26*wind-.27*hit-.28*follow+.19*recoil
+    lean=(.103+.019*sin(2*tau*t) if run else -.058 if move else -.082*relaxed)+.014*breath+.105*hit+.08*brace-.28*recoil-1.20*fall
+    twist=-.38*pulse(draw,0,.30,.67)-(.254 if run else .21)*wave+.26*wind-.27*hit-.28*follow+.19*recoil
     # The weapon first connects at frame 12. Let the elbow and shoulder
     # absorb its momentum before returning to guard. Cloth follows later.
     stop=pulse(t,12/39,16/39,25/39) if kind=='Strike' else 0
     swing=sin(t*tau-.8) if move else stop
     m['Scabbard']=m['Pelvis'] @ around(scabbard,rot(.59*down+.84*fall+.085*swing,0,-.23*down))
     m['Chest']=m['Pelvis'] @ around(spine,rot(lean,twist,-.10*recoil+.10*down))
-    m['Neck']=m['Chest'] @ around(neck,rot(-.30*lean*(1-fall),-.35*(twist+turn)))
+    m['Neck']=m['Chest'] @ around(neck,rot(-(.85 if run else .30)*lean*(1-fall),-.35*(twist+turn)))
     m['Helm']=m['Neck'] @ around(head,rot(.02*breath+.105*brace-.12*recoil+.16*down-.065*fall,-.43*(twist+turn)))
     # Fold each row of cloth against the ground, keeping it behind the torso.
     drape=.025+.095*wave**2+.12*hit+.015*breath+.24*recoil
@@ -271,29 +393,29 @@ def pose(kind,t,slope,rise):
         if kind=='Fall':
             gap=min((m[part] @ v).y for v in cloth[part])
             m[part].translation.y+=max(0,.007-gap)
+    if move:
+        travelling_arms(m,run,cos(t*tau+(.24 if run else -.16)))
+        return m
     for s,side in sides:
         _,shoulder,elbow=bones['Arm'+side]
         grip=bones['Hand'+side][1]
         if s>0:
-            upper=(.39 if run else .24)*-wave+.30*wind-.88*hit-.59*follow+.36*recoil-.14*brace+.37*fall
-            fore=-.10*wave-.70*wind+.19*hit+.71*follow+.10*recoil+.26*brace+.97*fall
-            hand=.055*wave-.87*wind+.88*hit+1.41*follow-.16*brace+.82*fall
+            upper=.30*wind-.88*hit-.59*follow+.36*recoil-.14*brace+.37*fall
+            fore=-.70*wind+.19*hit+.71*follow+.10*recoil+.26*brace+.97*fall
+            hand=-.87*wind+.88*hit+1.41*follow-.16*brace+.82*fall
             upper-=.054*stop
             fore-=.095*stop
+            fore+=.32*(1-max(wind,hit,follow,fall))-.16*hit
             hand-=.14*stop
+            hand-=.20*(1-max(wind,hit,follow,fall))-.08*hit
             lateral=.29*wind+.20*hit+.15*recoil+.70*down
             yaw=-.16*follow+.12*wind+.08*hit
         else:
-            upper=.12*wave-.49*brace+.20*recoil-.12*hit+.25*fall
-            fore=.06*wave-.10*brace+.16*recoil+.56*fall
-            hand=.03*wave-.13*brace+.17*recoil+.19*fall
+            upper=-.49*brace+.20*recoil-.12*hit+.25*fall
+            fore=-.10*brace+.16*recoil+.56*fall
+            hand=-.13*brace+.17*recoil+.19*fall
             lateral=-.26*hit-.28*follow-.13*brace-.43*down
             yaw=-.17*brace-.11*wind
-            if move:
-                # Keep the leading knee behind the rim as the pelvis lowers.
-                upper -= .28 if run else .09
-                fore -= .14 if run else .04
-                hand -= .35 if run else .11
         base=m['Chest']
         def settle(direction, original, target):
             # Let the arm unfold sideways as the torso rolls onto its back.
@@ -317,6 +439,9 @@ def pose(kind,t,slope,rise):
             q=wrist.to_quaternion().slerp(end.to_quaternion(),smooth((t-.48)/.48))
             wrist=q.to_matrix().to_4x4()
         m['Hand'+side]=T(palm) @ wrist @ T(-grip)
+    m['Sword']=m['HandR']
+    if draw<1:
+        carry(m,draw)
     return m
 
 # All translations are expressed relative to the stationary game entity.
@@ -325,6 +450,7 @@ clips = {'Idle':150,'Walk':60,'Run':31,'Strike':39,'Block':63,'Hit':33,'Fall':75
 for motion in ('Walk','Run'):
     for grade in ('Up','Down'):
         clips[motion+grade]=clips[motion]
+clips['Draw']=36
 rig.animation_data_create()
 rig.animation_data.use_nla = True
 scene.frame_start=0

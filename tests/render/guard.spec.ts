@@ -95,7 +95,7 @@ describe('guard animation atlas', () => {
         expect(medium!.count / 3).toBeLessThanOrEqual(2500)
         expect(shadow!.count / 3).toBeLessThanOrEqual(320)
         const core = asset.core
-        expect(core.ranges.map((r) => r.count / 3)).toEqual([788, 361, 120])
+        expect(core.ranges.map((r) => r.count / 3)).toEqual([788, 361, 128])
         const colors = core.geometry.getAttribute('color')
         const enamel = new THREE.Color(0x203766),
             ivory = new THREE.Color(0xe6dfbd)
@@ -126,17 +126,17 @@ describe('guard animation atlas', () => {
             }
             // Shield enamel, wing emblem and gold. Sword, helmet, cloth and both boots.
             for (const tile of [10, 11, 3]) expect(palette.has(tile)).toBe(true)
-            for (const joint of [4, 7, 10, 13, 16, 19]) expect(bones.has(joint)).toBe(true)
+            for (const joint of [1, 4, 7, 10, 16, 19, 20]) expect(bones.has(joint)).toBe(true)
             expect(bottom).toBeCloseTo(0)
         }
-        expect(Object.keys(asset.clips)).toHaveLength(15)
-        expect(asset.poses.image.width).toBe(60)
+        expect(Object.keys(asset.clips)).toHaveLength(22)
+        expect(asset.poses.image.width).toBe(63)
         for (const clip of Object.values(asset.clips)) {
             expect(clip.start + clip.frames).toBeLessThan(asset.poses.image.height)
         }
         const joints = asset.geometry.getAttribute('guardJoints')
         for (let i = 0; i < joints.count; i++) {
-            if (joints.getX(i) >= 20 || joints.getY(i) >= 20) throw new Error('Joint out of range')
+            if (joints.getX(i) >= 21 || joints.getY(i) >= 21) throw new Error('Joint out of range')
         }
         expect(Math.max(...asset.geometry.index!.array)).toBeLessThan(joints.count)
         asset.dispose()
@@ -160,7 +160,7 @@ describe('guard animation atlas', () => {
                     const j = geometry.index!.getX(i)
                     point.fromBufferAttribute(position, j)
                     const joint = joints.getX(j)
-                    if (joint === 13 && point.y > tip.y) tip.copy(point)
+                    if (joint === 20 && point.y > tip.y) tip.copy(point)
                     if (surface.getZ(j)) cloth = true
                     if (joint !== 10) continue
                     if (surface.getZ(j) || surface.getW(j)) throw Error('Shield colour varies with ID')
@@ -177,7 +177,7 @@ describe('guard animation atlas', () => {
                 expect(shield.getSize(point).y).toBeGreaterThan(0.73)
                 expect(wings.getCenter(center).distanceTo(new THREE.Vector3(-0.247, 1.105, 0.51))).toBeLessThan(0.04)
                 expect(wings.getSize(point).x).toBeGreaterThan(0.39)
-                expect(tip.distanceTo(new THREE.Vector3(0.481, 1.821, 0.707))).toBeLessThan(0.035)
+                expect(tip.distanceTo(new THREE.Vector3(0.497, 1.816, 0.689))).toBeLessThan(0.035)
             }
         }
         asset.dispose()
@@ -278,6 +278,12 @@ describe('guard animation atlas', () => {
         expect(motion.row).toBe(asset.clips.Walk.start + 15)
         expect(motion.incline).toBe(asset.clips.WalkUp.start + 15)
         expect(motion.blend).toBeCloseTo(0.5)
+        s.weaponReady = 1
+        motion.sample(asset.clips, s, 1, (_, z) => (z * slope) / 2)
+        expect(motion.row).toBe(asset.clips.ArmedWalk.start + 15)
+        expect(motion.incline).toBe(asset.clips.ArmedWalkUp.start + 15)
+        expect(motion.blend).toBeCloseTo(0.5)
+        s.weaponReady = 0
         s.heading = Math.PI
         s.gait += 4.96
         motion.sample(asset.clips, s, 22, (_, z) => z * slope)
@@ -319,6 +325,39 @@ describe('guard animation atlas', () => {
         }
         asset.dispose()
     })
+    it('carries the blade inside the sheath, then transfers it to the drawing hand', () => {
+        const core = createGuardCore()
+        const motion = new GuardMotion()
+        const { data, width } = core.poses.image
+        const hilt = new THREE.Vector3(0.3424, 1.16, 0.2438)
+        const axis = new THREE.Vector3(0.19, 0.81, 0.55).normalize()
+        const mouth = new THREE.Vector3(-0.2, 0.93, 0.09)
+        const point = (row: number, bone: number, p: THREE.Vector3) => {
+            const offset = row * width * 4 + bone * 12
+            const m = Array.from(data!.subarray(offset, offset + 12), THREE.DataUtils.fromHalfFloat)
+            return p.clone().applyMatrix4(new THREE.Matrix4().fromArray([...m, 0, 0, 0, 1]).transpose())
+        }
+        for (const name of ['Rest', 'Walk', 'Run'] as const) {
+            const clip = core.clips[name]
+            for (let i = 0; i <= clip.frames; i++) {
+                const row = clip.start + i
+                const guard = point(row, 20, hilt.clone().addScaledVector(axis, 0.08))
+                expect(guard.distanceTo(point(row, 1, mouth))).toBeLessThan(0.003)
+                expect(point(row, 20, hilt).distanceTo(point(row, 13, hilt))).toBeGreaterThan(0.35)
+            }
+        }
+        const s = soldier(1, { state: 'fight', weaponReady: 0.5 })
+        motion.sample(core.clips, s, 0.3, flat)
+        expect(motion.row).toBe(core.clips.Draw.start + core.clips.Draw.frames / 2)
+        for (const name of ['Draw', 'Block', 'Strike', 'CloseStrike', 'HitRight', 'Falls', 'ArmedWalk', 'ArmedRun'] as const) {
+            const clip = core.clips[name]
+            for (let i = name === 'Draw' ? 11 : 0; i <= clip.frames; i++) {
+                const row = clip.start + i
+                expect(point(row, 20, hilt).distanceTo(point(row, 13, hilt))).toBeLessThan(0.002)
+            }
+        }
+        core.dispose()
+    })
     it('keeps the sword grip, feet and contact tick in a crowded formation and distinguishes blocks from hits', () => {
         const asset = model()
         const { clips } = asset
@@ -328,7 +367,7 @@ describe('guard animation atlas', () => {
         expect(motion.row).toBe(clips.CloseStrike.start + 12)
         const data = Float32Array.from(asset.poses.image.data, THREE.DataUtils.fromHalfFloat)
         const matrix = (row: number, joint: number) => {
-            const start = (row * 20 + joint) * 12
+            const start = (row * 21 + joint) * 12
             return new THREE.Matrix4().fromArray([...data.slice(start, start + 12), 0, 0, 0, 1]).transpose()
         }
         const grip = new THREE.Vector3(0.3424, 1.16, 0.2438)
@@ -439,7 +478,7 @@ describe('army guard integration', () => {
             expect(mesh.castShadow).toBe(true)
             expect(mesh.customDepthMaterial).toBeInstanceOf(THREE.MeshDepthMaterial)
             Reflect.apply(mesh.onBeforeShadow, mesh, [])
-            expect(mesh.geometry.drawRange.count).toBe((distance < 60 ? 165 : 120) * 3)
+            expect(mesh.geometry.drawRange.count).toBe((distance < 60 ? 163 : 128) * 3)
             Reflect.apply(mesh.onAfterShadow, mesh, [])
             expect(mesh.geometry.drawRange).toEqual(range)
         }
