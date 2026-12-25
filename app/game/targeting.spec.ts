@@ -96,4 +96,21 @@ describe('兵の索敵', () => {
         self.hp = 15
         expect(scan()).toMatchObject({ best: undefined, enemies: 1 })
     })
+    it('持ち場と隊長の両方に届くセルだけを調べ、負傷時は視界全体を数える', () => {
+        const self = soldier(0, 0, 'pikeman')
+        const near = soldier(1, 0), other = soldier(2, 50)
+        const { battle, squad, collect } = setup(self, near, other)
+        const post = { x: center, y: center + 48 }
+        const scan = () => scanTargets(battle, self, squad, post, post, 3, 0)
+        expect(scan().best).toBe(other)
+        expect(collect.mock.results.map(r => r.value)).toEqual([0, 1])
+        self.hp = 10
+        expect(scan()).toMatchObject({ enemies: 2, best: other })
+    })
+    it('持ち場をまたいだ移動でも元のセルの優先順位を維持する', () => {
+        const self = soldier(0, 0, 'pikeman'), a = soldier(1, -40), b = soldier(2, 40)
+        const { battle, squad } = setup(self, a, b)
+        a.y = b.y = center + 6
+        expect(scanTargets(battle, self, squad, self, self, 6, 46).best).toBe(a)
+    })
 })

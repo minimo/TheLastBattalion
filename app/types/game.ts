@@ -60,6 +60,8 @@ export interface Soldier {
     tired?: boolean
     deliveryStart?: number
     crowding?: number
+    /** 描画用。押し合いで体を逃がす方向と強さ（右が正）。 */
+    yieldSide?: number
     /** 攻撃元の方向。被弾した兵の右と前を正とする。 */
     impact?: { time: number; side: number; front?: number; shield: boolean }
     /** 連続して走った時間。騎兵の突撃判定に使う。 */

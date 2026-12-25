@@ -21,7 +21,7 @@ try {
     const errors = []
     page.on('pageerror', (error) => errors.push(error.message))
     await page.addInitScript((q) => localStorage.setItem('tlb.graphics.quality', q), quality)
-    await page.goto('http://localhost:8100/')
+    await page.goto(process.env.TLB_URL ?? 'http://localhost:8100/', { timeout: 120000 })
     await page.waitForFunction(() => window.__tlbProfile && window.__tlbStore)
     page.on('console', (m) => {
         if (m.type() === 'error' && /WebGL|shader/i.test(m.text())) errors.push(m.text())

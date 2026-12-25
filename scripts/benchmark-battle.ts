@@ -10,6 +10,8 @@ import { createWeatherState } from '../app/game/weather'
 import { distribution } from '../app/render/renderProfile'
 
 const seed = '1', mode = 'field', map = 'standard'
+const minutes = Number(process.env.MINUTES_GAME ?? 4)
+if (!Number.isInteger(minutes) || minutes < 1) throw Error('MINUTES_GAME must be a positive integer')
 const random = createMulberry32(hashString(seed))
 const { mapGrid } = generateMap(random, map)
 const battle = createBattle(mapGrid, random, mode, { player: defaultDeployment(mode, 'player'), cpu: cpuDeployment(mode, random) })
@@ -20,7 +22,7 @@ const commander = createCpuCommander(battle)
 orderArmy(battle, 'player', 'charge')
 
 const dt = .05
-for (let minute = 1; minute <= 4 && !battle.winner; minute++) {
+for (let minute = 1; minute <= minutes && !battle.winner; minute++) {
     const samples: number[] = []
     for (let tick = 0; tick < 60 / dt && !battle.winner; tick++) {
         const start = performance.now()
@@ -32,6 +34,6 @@ for (let minute = 1; minute <= 4 && !battle.winner; minute++) {
         seed, map, seconds: Math.round(battle.time), dt, tickMs: distribution(samples),
         meanMs: samples.reduce((sum, value) => sum + value, 0) / samples.length,
         soldiers: battle.soldiers.length, fighting: battle.soldiers.filter(s => s.state === 'fight').length,
-        arrows: battle.arrows.length, visionVersion: battle.vision.version, pendingPaths: battle.paths.pendingCount,
+        killed: battle.killed, arrows: battle.arrows.length, visionVersion: battle.vision.version, pendingPaths: battle.paths.pendingCount,
     }))
 }

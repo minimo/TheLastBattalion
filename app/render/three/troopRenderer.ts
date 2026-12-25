@@ -146,7 +146,7 @@ function createBatch(
         shadowOnly = 0
     return {
         level,
-        write(s: Soldier, y: number, seed: number, motion: Pick<GuardMotion, 'row' | 'incline' | 'blend'>, only: boolean) {
+        write(s: Soldier, y: number, seed: number, motion: Pick<GuardMotion, 'row' | 'incline' | 'blend' | 'heading'>, only: boolean) {
             if (only) shadowOnly++
             if (count === root.buffer.count) {
                 const next = create(root.buffer.count * 2)
@@ -177,10 +177,10 @@ function createBatch(
             }
             const secondary = packPose(seed, motion.incline)
             let changed = false
-            if (angles[slot] !== s.heading) {
-                angles[slot] = s.heading
-                if (heading !== s.heading) {
-                    heading = s.heading
+            if (angles[slot] !== motion.heading) {
+                angles[slot] = motion.heading
+                if (heading !== motion.heading) {
+                    heading = motion.heading
                     c = Math.fround(Math.cos(heading))
                     sn = Math.fround(Math.sin(heading))
                 }
@@ -300,6 +300,7 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
     let hd: Model | undefined,
         requested = false,
         destroyed = false
+    let fieldEnter2 = 0, fieldExit2 = 0, lineEnter2 = 0, lineExit2 = 0
     let focal = 0,
         ortho = false,
         overview = false,
@@ -383,6 +384,11 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
             detail = !!view?.guardDetail
             if (!detail) pending[0].clear()
             focal = view ? (view.viewportHeight * view.camera.projectionMatrix.elements[5]!) / 2 : 0
+            // Camera thresholds are shared by every battalion in this view.
+            fieldEnter2 = (focal / enter[2]) ** 2
+            fieldExit2 = (focal / exit[2]) ** 2
+            lineEnter2 = (focal / enter[3]) ** 2
+            lineExit2 = (focal / exit[3]) ** 2
             close.clear()
             weights.clear()
             contacts.count = details.count = 0
@@ -391,7 +397,7 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
             const nearest = ortho ? 1 : visibility.nearestCell
             overview = focal > 0 && nearest > (tallest * focal) / exit[3]
             if (!view || nearest > (tallest * focal) / enter[2]) return
-            const limit2 = (focal / enter[2]) ** 2
+            const limit2 = fieldEnter2
             const closeEnter = (focal / enter[1]) ** 2,
                 closeExit = (focal / exit[1]) ** 2
             const highEnter = (focal / enter[0]) ** 2,
@@ -456,20 +462,22 @@ export function createTroopRenderer(group: THREE.Group, load = loadGuard, atlas?
             rig = rigs[s.owner][s.type],
         ) {
             const height = rig.height
-            let level = overview ? 4 : close.get(s)
+            const last = previous.get(s) ?? 4
+            let level = overview ? 4 : close.size ? close.get(s) : undefined
             if (level === undefined) {
-                const last = previous.get(s) ?? 4
                 center.set(s.x, y + height / 2, s.y)
                 const distance = (ortho ? 1 : visibility.distanceSquared(center)) / (height * height)
-                const field = focal / (last <= 2 ? exit[2] : enter[2])
-                const line = focal / (last <= 3 ? exit[3] : enter[3])
-                level = !focal || distance <= field * field ? 2 : distance <= line * line ? 3 : 4
+                const field = last <= 2 ? fieldExit2 : fieldEnter2
+                const line = last <= 3 ? lineExit2 : lineEnter2
+                level = !focal || distance <= field ? 2 : distance <= line ? 3 : 4
             }
             // Absence is LOD 4. Clear prior detail only for submitted soldiers.
-            if (level !== 4) previous.set(s, level)
-            else if (previous.has(s)) previous.delete(s)
+            if (last !== level) {
+                if (level === 4) previous.delete(s)
+                else previous.set(s, level)
+            }
             const seed = troopSeed(s.id)
-            const weight = level < 3 && !shadowOnly ? (weights.get(s) ?? 0) : 0
+            const weight = level < 3 && !shadowOnly && weights.size ? (weights.get(s) ?? 0) : 0
             if (rig.id === -1) {
                 motion.sample(base.clips, s, time, surface, level < 4, gaitOffset(seed), weight)
                 if (weight > 0) guardContact.adjust(rig, s, time, surface, seed, motion, weight, cast)

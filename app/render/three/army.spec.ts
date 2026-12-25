@@ -321,8 +321,18 @@ describe('army visibility and skeletal streams', () => {
                 expect(mesh.geometry.instanceCount).toBe(1)
                 const attr = mesh.geometry.getAttribute('guardPose')
                 const row = mesh.geometry.getAttribute('guardRoot').getW(0)
-                first ??= row
-                expect(row).toBe(first)
+                // Near archers sample two instants as well as two pitches.
+                // Compare the action key behind the temporary row at all LODs.
+                const shader = { uniforms: {}, vertexShader: '', fragmentShader: '' } as THREE.WebGLProgramParametersWithUniforms
+                const material = mesh.material as THREE.Material
+                material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+                const atlas = shader.uniforms.guardBones!.value as THREE.DataTexture
+                const sources = atlas.userData.contactSources as Float32Array
+                const start = atlas.image.height - sources.length
+                const source = row < start ? row : sources[row - start]!
+                if (row >= start) expect(rig.bow).toBe(true)
+                first ??= source
+                expect(source).toBe(first)
                 expect(attr.getY(0) - (attr.getY(0) % poseRows)).toBe(packPose(troopSeed(s.id), 0))
                 expect(attr.getW(0)).toBeCloseTo(Math.sin(s.heading))
                 expect(r.stats.unitLods[level]).toBe(1)

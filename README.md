@@ -20,7 +20,7 @@ npm run preview
 
 [描画性能の計測手順と変更前後の比較](docs/render-performance.md)
 
-[ユニットリファインのロードマップ（U0〜U12）](docs/unit-refinement-roadmap.md)
+[ユニットリファインのロードマップ（U0〜U67）](docs/unit-refinement-roadmap.md)　｜　[Phase 16〜19の変更と検証](docs/unit-phase16-19.md)　｜　[発進・停止・持ち替えと被弾の確認](output/troop-motion.html)
 
 ## 操作
 

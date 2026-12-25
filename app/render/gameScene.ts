@@ -15,6 +15,7 @@ import { companyLeader, companyPosition, companySquads, orderDestination, placem
 import { createModelKit, FACTION, OCCLUDER_LAYER } from './three/models'
 import { DEFAULT_QUALITY, QUALITY, detailScale, pixelRatio, type Quality } from './performance/quality'
 import { createRenderProfile } from './renderProfile'
+import { createTerrainWarmup } from './performance/terrainWarmup'
 import { createShadowSchedule } from './performance/shadows'
 import { HEIGHTFIELD_SIZE } from './three/heightfield'
 import { createTerrainPreparation } from './three/terrainPreparation'
@@ -312,6 +313,7 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
     }
     const shadowSchedule = createShadowSchedule()
     let stationaryFrames = 0, mergeDistantTrees = true
+    const terrainWarmup = createTerrainWarmup(renderer, camera, scene, sun)
     sun.shadow.bias = -.0004
     scene.add(sky, sun, sun.target)
     let light: MapTheme['light'] = MAP_THEME.standard.light
@@ -815,6 +817,7 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
             mapReference = gameStore.mapGrid
             scene.add(world.group)
             visionShade.apply(world.group)
+            terrainWarmup.start(world.treeSamples, army.group)
             buildCamps(battle.forts)
             prepareRoutes(battle)
             resetCamera()
@@ -839,7 +842,7 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
             camera.lookAt(controls.target)
         }
         camera.updateMatrixWorld()
-        world.updateDetail(camera.position, scale, settings.grass)
+        let forestChanged = world.updateDetail(camera.position, scale, settings.grass)
         const weather = blendWeatherLook(battle.weather, weatherLook)
         atmosphere.setWeather(weather)
         atmosphere.update(camera, getNightAlpha(gameStore.dayTime) * 2, gameStore.dayTime)
@@ -963,8 +966,11 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
         // 敵の建設物は、一度認識したものだけを描く。
         const knownSites = revealed ? battle.constructions : battle.constructions.filter(site => isSiteKnown(site, 'player'))
         const sitesChanged = constructions.update(knownSites)
-        if (fellingBattle !== battle) { world.regrowTrees(); fellingBattle = battle }
-        for (const site of knownSites) world.fellTrees(felledCells(site))
+        if (fellingBattle !== battle) {
+            if (world.regrowTrees()) forestChanged = true
+            fellingBattle = battle
+        }
+        for (const site of knownSites) if (world.fellTrees(felledCells(site))) forestChanged = true
         if (constructions.group.children.length !== shadedPieces) { shadedPieces = constructions.group.children.length; visionShade.apply(constructions.group) }
         updateConstructionLabels(knownSites)
         // 建設場所の下見（場所選び中、または工兵を川へドラッグ中の橋）。
@@ -983,7 +989,9 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
             && army.stats.unitLods[4] === army.stats.renderedSoldiers && !battle.arrows.length
         const moved = shadowSchedule.update(camera, sun, battle, gameStore.status, animationTime,
             revealed, sitesChanged, army.stats.shadowSoldiers + battle.arrows.length, army.stats.shadowChanged, overview)
-        if (moved || sitesChanged) {
+        // Building progress invalidates the depth pass but not the tree
+        // batches. Only a changed view, LOD or actual felling needs a repack.
+        if (moved || forestChanged) {
             stationaryFrames = 0
             world.cullTrees?.(camera, SUN_OFFSET)
         } else if (++stationaryFrames === 3 && mergeDistantTrees && shadowHalf === SHADOW_HALF && sun.shadow.map) {
@@ -1005,6 +1013,7 @@ export async function createGameScene({ canvasEl, gameStore, input, quality = DE
     frame = requestAnimationFrame(animate)
     return { prepareTerrain: terrainPreparation.start, resetCamera, focusSquad, focusCompany, setQuality, destroy() {
         destroyed = true
+        terrainWarmup.clear()
         terrainPreparation.destroy()
         if (routeIdle !== undefined) cancelIdleCallback(routeIdle)
         cancelAnimationFrame(frame)

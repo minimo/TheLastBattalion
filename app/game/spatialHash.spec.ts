@@ -45,7 +45,11 @@ describe('近傍検索', () => {
         const self = soldier(0, 16, 16, 'player'), left = soldier(1, 13, 16, 'cpu')
         const right = soldier(2, 21, 16, 'player'), leaving = soldier(3, 18, 16, 'cpu')
         const out: Soldier[] = []
-        const contacts = () => out.slice(0, hash.collectContacts(self, 6, 5, out)).map(s => s.id)
+        const d2: number[] = []
+        const contacts = () => out.slice(0, hash.collectContacts(self, 6, 5, out, undefined, d2)).map((s, i) => {
+            expect(d2[i]).toBe((s.x - self.x) ** 2 + (s.y - self.y) ** 2)
+            return s.id
+        })
         const group = [self, left, right, leaving]
         hash.rebuild(group, true)
         expect(contacts()).toEqual([1, 3])

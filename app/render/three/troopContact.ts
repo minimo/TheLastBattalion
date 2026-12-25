@@ -2,11 +2,22 @@ import { DataUtils, Matrix4, Quaternion, Vector3, type DataTexture } from 'three
 import { METER } from '../../game/dimensions'
 import type { Soldier } from '../../types/game'
 import { B, staffTip, type TroopRig } from './troopRig'
+import type { DrawSample } from './archery'
+import { impactPitch } from './troopGait'
 import { bend, segment } from './troopJoints'
 import { packPose, poseRows } from './troopVariation'
 
 type Surface = (x: number, z: number) => number
-type Motion = { row: number; incline: number; blend: number; travelling: boolean }
+type Motion = Partial<DrawSample> & {
+    row: number
+    incline: number
+    blend: number
+    travelling: boolean
+    heading?: number
+    crossfade?: boolean
+    bank?: number
+    upper?: number
+}
 type Plant = { x: number; z: number; heading: number; held: boolean; mix: number; dx: number; dz: number; turn: number }
 type Track = { feet: Plant[]; time: number; x: number; z: number; gait: number; heading: number; frame: number }
 
@@ -55,7 +66,7 @@ class RestPose {
             this.rig !== rig ||
             this.x !== s.x ||
             this.z !== s.y ||
-            this.heading !== s.heading ||
+            this.heading !== (motion.heading ?? s.heading) ||
             this.seed !== seed ||
             this.row !== motion.row ||
             this.incline !== motion.incline ||
@@ -106,13 +117,13 @@ const staffs = new WeakMap<TroopRig, ReturnType<typeof staffLandmarks>>()
 
 // Pin the sole in world space until lift-off. A contact never pulls a foot
 // arbitrarily far during a collision, a sharp pivot or a replay seek.
-function stabilize(p: Plant, sole: Vector3, s: Soldier, c: number, sn: number, width: number, limit: number) {
+function stabilize(p: Plant, sole: Vector3, s: Soldier, c: number, sn: number, width: number, limit: number, heading: number) {
     const x = sole.x * width
     if (sole.y <= 0.002) {
         if (!p.held) {
             p.x = s.x + METER * (c * x + sn * sole.z)
             p.z = s.y + METER * (c * sole.z - sn * x)
-            p.heading = s.heading
+            p.heading = heading
             p.held = true
         }
         const dx = (p.x - s.x) / METER,
@@ -124,7 +135,7 @@ function stabilize(p: Plant, sole: Vector3, s: Soldier, c: number, sn: number, w
             p.dx *= scale
             p.dz *= scale
         }
-        p.turn = clamp(angle(p.heading - s.heading), 0.85)
+        p.turn = clamp(angle(p.heading - heading), 0.85)
         p.mix = 1
     } else {
         p.held = false
@@ -278,8 +289,9 @@ export class ContactPoses {
         cast: boolean,
     ) {
         if (weight <= 0 || s.state === 'dead' || this.used >= contactLimit) return
-        const c = Math.cos(s.heading),
-            sn = Math.sin(s.heading)
+        const heading = motion.heading ?? s.heading
+        const c = Math.cos(heading),
+            sn = Math.sin(heading)
         // Match the packed buildScale applied after skinning, including the neutral ID.
         const traits = packPose(seed, 0) / poseRows
         const sx = 1 + ((traits & 7) - 3) * 0.015
@@ -300,7 +312,10 @@ export class ContactPoses {
         const cached = this.rest[this.used]!
         const baseHeight = surface(s.x, s.y)
         if (!Number.isFinite(baseHeight)) return
-        if (!motion.travelling && cached.matches(rig, s, seed, motion, weight, gx, gz, baseHeight, surface)) {
+        const pitch = impactPitch(s, time)
+        const bank = motion.bank ?? 0
+        const draw = motion.drawMix ?? 0
+        if (!pitch && !draw && !motion.travelling && cached.matches(rig, s, seed, motion, weight, gx, gz, baseHeight, surface)) {
             motion.row = this.start + this.used++
             motion.incline = motion.blend = 0
             return cached.drop
@@ -318,7 +333,7 @@ export class ContactPoses {
                 s.gait < track.gait ||
                 s.gait - track.gait > METER ||
                 Math.hypot(s.x - track.x, s.y - track.z) > METER ||
-                Math.abs(angle(s.heading - track.heading)) > 0.8 ||
+                Math.abs(angle(heading - track.heading)) > 0.8 ||
                 (s.x === track.x && s.y === track.z && s.gait !== track.gait)
             ) {
                 track = {
@@ -327,7 +342,7 @@ export class ContactPoses {
                     z: s.y,
                     time,
                     gait: s.gait,
-                    heading: s.heading,
+                    heading,
                     frame: this.frame,
                 }
                 this.tracks.set(s, track)
@@ -335,7 +350,7 @@ export class ContactPoses {
             track.frame = this.frame
             track.x = s.x
             track.z = s.y
-            track.heading = s.heading
+            track.heading = heading
             track.time = time
             track.gait = s.gait
         } else track = undefined
@@ -360,16 +375,17 @@ export class ContactPoses {
         }
         // Sample only the soles first. Most straight, level steps need no
         // matrix solve or upload, but must still remember the landing.
-        let corrected = steep
+        const upper = motion.upper ?? -1
+        let corrected = steep || upper >= 0 || !!pitch || !!bank || !!draw
         const flatGuard = rig.id === -1 && motion.travelling
         for (let i = 0; i < chains.length; i++) {
             const { bone, foot } = chains[i]!
             const leg = this.feet[i]!
             // Use the flat guard clip to avoid applying the uphill pitch twice.
-            this.read(motion.row, bone + 2, leg.flat, flatGuard ? 0 : motion.blend, motion.incline)
+            this.read(motion.row, bone + 2, leg.flat, flatGuard && !motion.crossfade ? 0 : motion.blend, motion.incline)
             leg.source.copy(foot).setY(0).applyMatrix4(leg.flat)
             leg.sole.copy(leg.source)
-            leg.turn = track ? stabilize(track.feet[i]!, leg.sole, s, c, sn, sx, rig.rider ? 0.39 : 0.23) : 0
+            leg.turn = track ? stabilize(track.feet[i]!, leg.sole, s, c, sn, sx, rig.rider ? 0.39 : 0.23, heading) : 0
             leg.rise = groundAt(leg.sole)
             corrected ||=
                 Math.abs(leg.rise) > 0.001 || Math.abs(leg.turn) > 0.001 || leg.sole.distanceToSquared(leg.source) > 0.000001
@@ -381,7 +397,7 @@ export class ContactPoses {
         if (!motion.travelling) {
             cached.x = s.x
             cached.z = s.y
-            cached.heading = s.heading
+            cached.heading = heading
             cached.seed = seed
             cached.row = motion.row
             cached.incline = motion.incline
@@ -394,6 +410,50 @@ export class ContactPoses {
         // On foot the last active slot is the hem or the spear pennant.
         const bones = rig.id === -1 || rig.rider ? this.pose.length : (rig.pennant ?? rig.hem) + 1
         for (let i = 0; i < bones; i++) this.read(motion.row, i, this.pose[i]!, motion.blend, motion.incline)
+        if (draw) {
+            for (let i = 0; i < bones; i++) {
+                this.read(motion.drawRow!, i, this.local, motion.blend, motion.drawIncline!)
+                const src = this.local.elements, dst = this.pose[i]!.elements
+                // A hidden arrow has a zero basis. Never scale a projectile
+                // through the archer when changing between hidden and nocked.
+                if (i === B.arrow && (!src[0] || !dst[0])) continue
+                for (let k = 0; k < 15; k++) dst[k] = dst[k]! + (src[k]! - dst[k]!) * draw
+            }
+        }
+        if (upper >= 0) {
+            // Keep the moving hips (and all four legs of a mount). Anchor the
+            // draw clip at the moving waist so grip, blade and scabbard stay
+            // together. Fade the overlay at both ends of the draw.
+            const progress = s.weaponReady ?? 0
+            const t = Math.min(1, progress * 8, (1 - progress) * 8)
+            const mix = t * t * (3 - 2 * t)
+            const waist = this.point.set(0, rig.id < 0 ? 0.95 : (95 + rig.rise) * rig.scale, 0)
+            const anchor = this.joint.copy(waist).applyMatrix4(this.pose[0]!)
+            this.read(upper, 0, this.local)
+            anchor.sub(waist.applyMatrix4(this.local))
+            for (let i = 0; i < bones; i++) {
+                if (rig.id < 0 ? i >= 14 && i < 20 : (i >= B.hip && i < B.arrow) || i >= B.mount) continue
+                this.read(upper, i, this.local)
+                const src = this.local.elements, dst = this.pose[i]!.elements
+                src[12] += anchor.x
+                src[13] += anchor.y
+                src[14] += anchor.z
+                for (let k = 0; k < 15; k++) dst[k] = dst[k]! + (src[k]! - dst[k]!) * mix
+            }
+        }
+        if (pitch || bank) {
+            // Turn and recoil around the waist. Feet and saddle must
+            // not pull the mount off the ground. Never reuse this transient pose.
+            const waist = rig.id < 0 ? 0.95 : (95 + rig.rise) * rig.scale
+            const recoil = this.rotation.makeTranslation(0, waist, 0)
+                .multiply(this.local.makeRotationX(rig.rider ? pitch * 0.6 : pitch))
+                .multiply(this.offset.makeRotationZ(-bank))
+                .multiply(this.offset.makeTranslation(0, -waist, 0))
+            for (let i = 0; i < bones; i++) {
+                if (rig.id < 0 ? i >= 14 && i < 20 : (i >= B.hip && i < B.arrow) || (rig.rider && i >= B.mount)) continue
+                this.pose[i]!.premultiply(recoil)
+            }
+        }
         // The saddle and rider follow the mount about its chest, not the floor.
         if (rig.rider && steep) {
             const pivot = 105 * rig.scale
@@ -488,7 +548,7 @@ export class ContactPoses {
                 segment(elbow, hand, mid, goal, this.pose[B.right + 1]!)
             }
         }
-        if (!motion.travelling) {
+        if (!motion.travelling && !pitch && !draw) {
             cached.count = probes
             cached.rig = rig
             cached.drop = weight * drop * sy * METER

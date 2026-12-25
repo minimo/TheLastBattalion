@@ -29,8 +29,8 @@ async function open(quality) {
             if (detail.isWebGLRenderer) window.renderer = detail
         })
     }, quality)
-    await page.goto('http://localhost:8100/')
-    await page.waitForFunction(() => window.__tlbView && window.__tlbStore && window.renderer)
+    await page.goto(process.env.TLB_URL ?? 'http://localhost:8100/', { timeout: 120000 })
+    await page.waitForFunction(() => window.__tlbView && window.__tlbStore && window.renderer, null, { timeout: 120000 })
     await page.evaluate(() => {
         window.army = window.scenes.find((scene) => scene.getObjectByName('army')).getObjectByName('army')
         delete window.scenes
@@ -49,16 +49,17 @@ async function open(quality) {
 // A fixed gait distance lets us compare the same 14 IDs between light levels
 // and verify their packed appearance, pose and heading through the zoom cycle.
 let reference
-async function lineup(quality) {
+const maps = ['standard', 'meadow', 'forest', 'snowfield', 'greatRiver', 'marsh', 'desert', 'wasteland', 'demonland']
+async function lineup(quality, mapsToCheck = ['standard'], times = ['noon', 'midnight']) {
     const page = await open(quality)
     await page.evaluate(() => {
         const canvas = window.renderer.domElement
         canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483647'
         document.body.append(canvas)
     })
-    for (const time of ['noon', 'midnight']) {
-        await page.evaluate((time) => {
-            window.start('standard', time)
+    for (const map of mapsToCheck) for (const time of times) {
+        await page.evaluate(({ map, time }) => {
+            window.start(map, time)
             const battle = window.__tlbStore.battle
             const home = battle.homes.player
             const x = home.x + home.front * 410,
@@ -83,7 +84,7 @@ async function lineup(quality) {
                 aim: 0,
             }))
             window.center = [x, z]
-        }, time)
+        }, { map, time })
         await wait(page)
         const y = await page.evaluate(() => {
             const body = window.army.children.find((o) => o.visible && o.geometry.name.startsWith('guard'))
@@ -103,7 +104,7 @@ async function lineup(quality) {
                 await page.waitForFunction(() =>
                     window.army.children.some((o) => o.visible && ['guard', 'guard:medium'].includes(o.geometry.name)),
                 )
-            await wait(page, 30)
+            await wait(page, mapsToCheck.length > 1 ? 6 : 30)
             const { poses, corrected, ...stats } = await page.evaluate(() => {
                 const stats = window.__tlbRenderStats()
                 const poses = [], corrected = []
@@ -139,7 +140,7 @@ async function lineup(quality) {
                     width: window.renderer.domElement.width,
                 }
             })
-            log('lineup', { time, view, ...stats, poses })
+            log('lineup', { map, time, view, ...stats, poses })
             assert.equal(stats.quality, quality)
             assert.equal(stats.width, { low: 1280, standard: 1600, high: 2240 }[quality])
             assert.equal(stats.shadowSize, { low: 1024, standard: 2048, high: 4096 }[quality])
@@ -161,7 +162,7 @@ async function lineup(quality) {
             if (view === 'middle' || view === 'far') assert.equal(corrected.length, 0)
             reference ??= poses
             assert.deepEqual(poses, reference)
-            if (view !== 'return') await shot(page, [quality, time, view].join('-'))
+            if (view !== 'return') await shot(page, [map === 'standard' ? quality : map, time, view].join('-'))
         }
         if (quality === 'standard' && time === 'noon') {
             // Freeze simulation and exercise the real death animation for each rig.
@@ -383,6 +384,9 @@ async function rematches() {
 
 try {
     const checks = {
+        maps: async () => {
+            await lineup('standard', maps, ['noon'])
+        },
         interactions,
         rematches,
         standard: () => lineup('standard'),
@@ -390,7 +394,7 @@ try {
         high: () => lineup('high'),
     }
     const args = process.argv.slice(2)
-    for (const name of args.length ? args : Object.keys(checks)) {
+    for (const name of args.length ? args : Object.keys(checks).filter((key) => key !== 'maps')) {
         assert.ok(Object.hasOwn(checks, name), 'Unknown field test: ' + name)
         await checks[name]()
     }

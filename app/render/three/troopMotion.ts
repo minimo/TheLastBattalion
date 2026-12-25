@@ -5,7 +5,7 @@ import { restingPose, restRows } from './troopRest'
 import { aimRows, bowFrame, bowPose, bowSocket, drawingElbow, fitBowReach, raiseFraction, type Launch } from './archery'
 import type { Soldier } from '../../types/game'
 import { B, bones, lanceLength, lanceSlope, point as v, satchel, troops, type TroopRig } from './troopRig'
-import { gaitPhase, strideLength, type GaitState } from './troopGait'
+import { gaitPhase, movementHeading, runWeight, travelWeight, strideLength, type GaitState } from './troopGait'
 import { METER } from '../../game/dimensions'
 
 // Rows 104–135 are role-specific. Rows 136–143 hold the opposite recoil.
@@ -468,6 +468,13 @@ export function launchSocket(r: TroopRig, shot: Launch, base: number) {
 
 export class TroopMotion {
     travelling = false
+    heading = 0
+    drawRow = 0
+    drawIncline = 0
+    drawMix = 0
+    bank = 0
+    upper = -1
+    crossfade = false
     row = 0
     incline = 0
     blend = 0
@@ -480,6 +487,14 @@ export class TroopMotion {
         }
         if (s.hp < state.hp) state.hit = time
         state.hp = s.hp
+        this.drawMix = 0
+        this.bank = 0
+        this.upper = -1
+        this.crossfade = false
+        // A resting formation needs no turn history until its first step.
+        this.heading = interpolate && (s.moving || state.facing !== undefined || s.impact)
+            ? movementHeading(state, s, time, r.rider)
+            : s.heading
         this.travelling = false
         this.incline = this.blend = 0
         const start = r.id * frames.end
@@ -487,19 +502,30 @@ export class TroopMotion {
         const combat = s.state === 'fight' || s.state === 'assault'
         const age = time - (s.impact?.time ?? state.hit)
         const blocked = s.impact?.shield && (r.pike || r.type === 'infantry')
+        const moving = !!s.moving || (!combat && s.state !== 'hold' && speed > 0.04)
+        const smoothStop = interpolate && !r.rider && !combat && !s.swing && !s.task && !s.weaponReady &&
+            s.state !== 'dead' && age >= 0.36
+        const travel = travelWeight(state, time, moving, smoothStop)
         const windup = 0.2 + 0.05 * offset
         const ready = !s.moving && (combat || s.task) && s.attackTimer > 0 && s.attackTimer <= windup
         let frame = 0
         if (s.state === 'dead') return sampleFall(this, s, time, start, r.rider, offset)
-        else if (age >= 0 && age < 0.36 && (blocked || s.swing <= 0.35)) {
-            const key = Math.round((lastHitKey * age) / 0.36)
-            const left = (s.impact?.side ?? 0) < 0 && key > 0 && key < lastHitKey
-            frame = (blocked ? frames.second : left ? frames.leftHit : frames.hit) + key
+        else if (age >= 0 && age < 0.36 && s.swing <= 0.35) {
+            // Redirect both endpoints of a left hit to the shared right
+            // endpoint. The adjacent atlas rows belong to other soldiers.
+            const t = lastHitKey * age / 0.36
+            const key = Math.round(t)
+            const left = (s.impact?.side ?? 0) < 0
+            const hitRow = (k: number) =>
+                (blocked ? frames.second : left && k > 0 && k < lastHitKey ? frames.leftHit : frames.hit) + k
+            frame = hitRow(key)
+            this.incline = start + hitRow(key + (t > key ? 1 : key ? -1 : 0))
+            this.blend = Math.abs(t - key)
         } else if (!s.moving && !s.swing && s.weaponReady && s.weaponReady < 1 && (!r.bow || s.arrows > 0)) {
             // The first part brings the bow up and reaches over the shoulder.
             // Reuse the normal nock and draw keys for the rest of the first shot.
             if (r.bow && s.weaponReady >= raiseFraction) {
-                aimRows(this, start, s.aim, s.weaponReady, true)
+                aimRows(this, start, s.aim, s.weaponReady, true, detail ? this : undefined)
                 return
             }
             const t = (s.weaponReady / (r.bow ? raiseFraction : 1)) * (raiseEnd(r) - raiseStart(r) - 1)
@@ -508,7 +534,7 @@ export class TroopMotion {
             this.blend = Math.fround(t % 1)
         } else if (r.bow && (s.swing >= 0.55 || (s.arrows > 0 && (s.swing > 0 || (!s.moving && combat))))) {
             // The 0.7 s cycle begins at release, including the final shot.
-            aimRows(this, start, s.aim, 1 - s.swing / 0.7, s.arrows > 0)
+            aimRows(this, start, s.aim, 1 - s.swing / 0.7, s.arrows > 0, detail ? this : undefined)
             return
         } else if (r.pack && s.task === 'deliver' && !s.moving) {
             const elapsed = Math.max(0, time - (s.deliveryStart ?? 0) - offset * 0.3)
@@ -532,11 +558,46 @@ export class TroopMotion {
             frame =
                 (s.task === 'demolish' ? frames.second : s.task === 'build' || close ? frames.extra : frames.strike) +
                 index
-        } else if (s.moving || (!combat && speed > 0.04)) {
+        } else if (travel > 0) {
             this.travelling = true
-            const phase = gaitPhase(state, s, speed, r.rider, r.scale, offset)
+            const phase = !moving && state.lastPhase !== undefined
+                ? state.lastPhase : gaitPhase(state, s, speed, r.rider, r.scale, offset)
+            state.lastPhase = phase
+            if (smoothStop) this.bank = (state.bank ?? 0) * travel
+            if (travel < 1) {
+                const count = state.running ? 24 : 28
+                restRows(this, start, s, time, offset, 0)
+                this.incline = this.row
+                this.row = start + (state.running ? frames.run : frames.walk) + Math.round(phase * count) % count
+                this.blend = 1 - travel
+                this.crossfade = true
+                return
+            }
+            const mix = interpolate ? runWeight(state, time) : 0
             const run = state.running
-            const armed = (s.weaponReady ?? 0) >= 0.5 ? armedGaits.get(r.id) : undefined
+            const readiness = s.weaponReady ?? 0
+            const combatRows = readiness > 0 ? armedGaits.get(r.id) : undefined
+            const armed = readiness >= 0.5 ? combatRows : undefined
+            if (combatRows && readiness < 1) {
+                this.upper = start + raiseStart(r) + readiness * (raiseEnd(r) - raiseStart(r) - 1)
+            }
+            if (combatRows && readiness < 1 && detail < 1) {
+                // At distance use the two existing instance rows. The near
+                // solver replaces the arms with the actual lift trajectory.
+                const count = run ? 12 : 14
+                const i = Math.round(phase * count) % count
+                this.row = start + (run ? frames.run : frames.walk) + 2 * i
+                this.incline = combatRows[(run ? 14 : 0) + i]!
+                this.blend = smooth(readiness)
+                return
+            }
+            if (interpolate && mix > 0 && mix < 1) {
+                this.row = armed ? armed[Math.round(phase * 14) % 14]! : start + frames.walk + Math.round(phase * 28) % 28
+                this.incline = armed ? armed[14 + Math.round(phase * 12) % 12]! : start + frames.run + Math.round(phase * 24) % 24
+                this.blend = mix
+                this.crossfade = true
+                return
+            }
             const count = (run ? 24 : 28) / (armed ? 2 : 1)
             const first = run ? frames.run : frames.walk
             // Round at the same precision as the pose stream. A full stride

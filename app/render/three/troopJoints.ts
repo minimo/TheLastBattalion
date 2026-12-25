@@ -51,8 +51,19 @@ export function bend(a: P, joint: P, b: P, start: P, end: P, pole: P, out = new 
     axis.normalize()
     const upper = a.distanceToSquared(joint),
         lower = b.distanceToSquared(joint)
+    if (d < 1e-8) {
+        if (pole.lengthSq() < 1e-12) pole.set(0, 0, 1)
+        return out.copy(start).addScaledVector(pole.normalize(), Math.sqrt(upper))
+    }
     const along = (upper - lower + d * d) / (2 * d)
-    pole.addScaledVector(axis, -pole.dot(axis)).normalize()
+    pole.addScaledVector(axis, -pole.dot(axis))
+    if (pole.lengthSq() < 1e-12) {
+        // A collinear pole otherwise collapses the elbow onto the shoulder axis.
+        if (Math.abs(axis.x) < 0.9) pole.set(1, 0, 0)
+        else pole.set(0, 0, 1)
+        pole.addScaledVector(axis, -pole.dot(axis))
+    }
+    pole.normalize()
     return out
         .copy(start)
         .addScaledVector(axis, along)

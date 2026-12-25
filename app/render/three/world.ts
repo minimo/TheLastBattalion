@@ -145,14 +145,15 @@ export function createWorld(grid: number[][], forts: Fort[], kit: ModelKit, layo
     group.add(water)
     const lastCamera = new THREE.Vector3(Infinity, 0, 0)
     let lastScale = 0, lastDensity = 0
-    return { group, field, mapType, theme, pickables: [terrain, surroundings, water, bridges.group], fellTrees: forest.fell, regrowTrees: forest.regrow, cullTrees: forest.cull,
+    return { group, field, mapType, theme, treeSamples: forest.samples, pickables: [terrain, surroundings, water, bridges.group], fellTrees: forest.fell, regrowTrees: forest.regrow, cullTrees: forest.cull,
         updateDetail(camera: THREE.Vector3, scale: number, density: number) {
             // 画質変更・リサイズ時は、静止中でも区画の詳細度を更新する。
-            if (scale === lastScale && density === lastDensity && lastCamera.distanceToSquared(camera) < 64) return
+            if (scale === lastScale && density === lastDensity && lastCamera.distanceToSquared(camera) < 64) return false
             lastCamera.copy(camera)
             lastScale = scale; lastDensity = density
             forest.update(camera, scale); terrainMeshes.update(camera, scale)
             bridges.update(camera, scale); scenery.update(camera, scale, density)
+            return true
         },
         update,
         destroy() {

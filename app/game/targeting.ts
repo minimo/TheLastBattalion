@@ -6,6 +6,15 @@ export const leashOf = (s: Soldier) => s.type === 'archer' ? UNIT_STATS[s.owner]
 
 const candidates: Soldier[] = []
 const CLOSE = 20
+// Scratch for the same synchronous scan as candidates.
+const bounds = { minX: 0, maxX: 0, minY: 0, maxY: 0 }
+
+// Preserve the original inclusive Math.hypot decision at the rounding boundary.
+function outsideReach(o: Point, p: Point, radius: number) {
+    const dx = o.x - p.x, dy = o.y - p.y
+    const diff = dx * dx + dy * dy - radius * radius
+    return Math.abs(diff) < 1e-7 ? Math.hypot(dx, dy) > radius : diff > 0
+}
 
 // 騎兵は弓兵、弓兵は騎兵を優先する。範囲外の敵にも同じ補正を使ってスコアの下限を求める。
 function score(distance: number, type: UnitType, preferred: boolean, current: boolean, ordered: boolean) {
@@ -41,13 +50,20 @@ export function scanTargets(
     // セルは移動前の位置なので、このティックで先に動いた兵の最大変位を加える。
     const margin = maxShift + 1e-6
     let limit = sight
-    if (!morale) {
-        if (slot) limit = Math.min(limit, Math.max(Math.abs(slot.x - s.x), Math.abs(slot.y - s.y)) + leash + margin)
-        if (leader) limit = Math.min(limit, Math.max(Math.abs(leader.x - s.x), Math.abs(leader.y - s.y)) + reach + margin)
+    // A wounded soldier still needs everybody in sight for the morale roll.
+    const clip = !morale && (slot || leader) ? bounds : undefined
+    if (clip) {
+        const a = leash + margin, b = reach + margin
+        clip.minX = Math.max(slot ? slot.x - a : -Infinity, leader ? leader.x - b : -Infinity)
+        clip.maxX = Math.min(slot ? slot.x + a : Infinity, leader ? leader.x + b : Infinity)
+        clip.minY = Math.max(slot ? slot.y - a : -Infinity, leader ? leader.y - b : -Infinity)
+        clip.maxY = Math.min(slot ? slot.y + a : Infinity, leader ? leader.y + b : Infinity)
+        const span = Math.max(s.x - clip.minX, clip.maxX - s.x, s.y - clip.minY, clip.maxY - s.y)
+        limit = Math.min(limit, Math.max(0, span))
     }
     let radius = morale ? sight : Math.min(limit, CLOSE + margin)
     for (let pass = 0; pass < 2 && (morale || !harmless); pass++) {
-        const count = battle.hash.collectNear(s.x, s.y, radius, candidates, owner)
+        const count = battle.hash.collectNear(s.x, s.y, radius, candidates, owner, clip)
         for (let k = 0; k < count; k++) {
             const o = candidates[k]!
             if (o === s) continue
@@ -63,8 +79,8 @@ export function scanTargets(
             if (!isOrderedTarget && d2 > stats.sight * stats.sight) continue
             const value = score(Math.sqrt(d2), s.type, o.type === preferred, o.id === s.targetId, isOrderedTarget)
             if (value >= bestScore) continue
-            if (slot && Math.hypot(o.x - slot.x, o.y - slot.y) > leash) continue
-            if (leader && Math.hypot(o.x - leader.x, o.y - leader.y) > reach) continue
+            if (slot && outsideReach(o, slot, leash)) continue
+            if (leader && outsideReach(o, leader, reach)) continue
             bestScore = value; best = o
         }
         if (pass === 1 || radius === limit) break

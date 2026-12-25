@@ -20,7 +20,7 @@ type TreeInstance = [THREE.InstancedMesh, number]
 
 /** 木を描き、マスを指定して消せるようにする（拠点の建設で切り払う）。切り株は残さない。 */
 export function createForest(trees: Tree[], kit: ForestKit, style: MapTheme['trees'] = { style: 'broadleaf', outsideCount: 0 }) {
-    const { group, parts, locate, update, cull, clearOverview, destroy } = createTrees(trees, kit, style)
+    const { group, samples, parts, locate, update, cull, clearOverview, destroy } = createTrees(trees, kit, style)
     const instancesOf = locate ?? ((tree: number) => (parts ?? []).flatMap(([mesh, perTree]) => Array.from({ length: perTree }, (_, k) => [mesh, tree * perTree + k] as TreeInstance)))
     const treesInCell = new Map<string, number[]>()
     trees.forEach((tree, i) => {
@@ -31,16 +31,20 @@ export function createForest(trees: Tree[], kit: ForestKit, style: MapTheme['tre
     const hidden = new THREE.Matrix4().makeScale(0, 0, 0)
     const originals: { mesh: THREE.InstancedMesh; index: number; matrix: THREE.Matrix4 }[] = []
     return {
-        group, destroy, cull,
+        group, destroy, cull, samples: samples ?? [],
         /** カメラの位置に合わせて木の細かさを切り替える。 */
         update(camera: THREE.Vector3, scale = 1) { update?.(camera, scale) },
         fell(cells: FortCell[]) {
+            let changed = false
             for (const { gx, gy } of cells) {
                 const key = `${gx},${gy}`
                 if (felled.has(key)) continue
                 felled.add(key)
-                clearOverview?.()
-                for (const tree of treesInCell.get(key) ?? []) for (const [mesh, index] of instancesOf(tree)) {
+                const trees = treesInCell.get(key)
+                if (!trees?.length) continue
+                if (!changed) clearOverview?.()
+                changed = true
+                for (const tree of trees) for (const [mesh, index] of instancesOf(tree)) {
                     const matrix = new THREE.Matrix4()
                     mesh.getMatrixAt(index, matrix)
                     originals.push({ mesh, index, matrix })
@@ -48,16 +52,19 @@ export function createForest(trees: Tree[], kit: ForestKit, style: MapTheme['tre
                     mesh.instanceMatrix.needsUpdate = true
                 }
             }
+            return changed
         },
         /** 切り払った木を元に戻す（同じ地図で戦い直すとき）。 */
         regrow() {
-            if (originals.length) clearOverview?.()
+            const changed = originals.length > 0
+            if (changed) clearOverview?.()
             for (const { mesh, index, matrix } of originals) {
                 mesh.setMatrixAt(index, matrix)
                 mesh.instanceMatrix.needsUpdate = true
             }
             originals.length = 0
             felled.clear()
+            return changed
         },
     }
 }
@@ -507,7 +514,7 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, kind: 'woodland' | '
         return { views, box, level: 0 }
     })
     const views = treeViews(group, chunks, LOD.woodland)
-    return { group, update: views.update, cull: views.cull, clearOverview: views.clearOverview, locate: (tree: number): TreeInstance[] => [where[tree]!], destroy() {
+    return { group, samples: chunks[0]?.views ?? [], update: views.update, cull: views.cull, clearOverview: views.clearOverview, locate: (tree: number): TreeInstance[] => [where[tree]!], destroy() {
         views.dispose()
         meshes.forEach(mesh => mesh.dispose())
         if (pine) bark.dispose()
@@ -516,7 +523,7 @@ function createWoodlandTrees(trees: Tree[], kit: ForestKit, kind: 'woodland' | '
     } }
 }
 
-function createTrees(trees: Tree[], kit: ForestKit, style: NonNullable<MapTheme['trees']>): { group: THREE.Group; parts?: TreePart[]; cull?: ReturnType<typeof treeViews>['cull']; clearOverview?: () => void; locate?: (tree: number) => TreeInstance[]; update?: (camera: THREE.Vector3, scale: number) => void; destroy(): void } {
+function createTrees(trees: Tree[], kit: ForestKit, style: NonNullable<MapTheme['trees']>): { group: THREE.Group; samples?: THREE.Group[]; parts?: TreePart[]; cull?: ReturnType<typeof treeViews>['cull']; clearOverview?: () => void; locate?: (tree: number) => TreeInstance[]; update?: (camera: THREE.Vector3, scale: number) => void; destroy(): void } {
     if (style.style === 'palm') return createPalms(trees, kit)
     if (style.style === 'dead') return createDeadTrees(trees, kit, style.barkColor ?? 0x4d463e)
     if (style.style === 'snowy') return createWoodlandTrees(trees, kit, 'snowy')
@@ -537,7 +544,7 @@ function createTrees(trees: Tree[], kit: ForestKit, style: NonNullable<MapTheme[
     const broad = deciduous(others, kit), pine = createWoodlandTrees(firs, kit, 'pine')
     const group = new THREE.Group()
     group.add(broad.group, pine.group)
-    return { group,
+    return { group, samples: [...broad.samples, ...pine.samples],
         locate(i) { const id = indices[i]!; return id < 0 ? pine.locate(-id - 1) : broad.locate(id) },
         update(camera, scale) { broad.update(camera, scale); pine.update(camera, scale) },
         cull(camera, offset, light) { broad.cull(camera, offset, light); pine.cull(camera, offset, light) },
@@ -697,7 +704,7 @@ function createBroadleafTrees(trees: Tree[], kit: ForestKit) {
         return { views, box, level: 0 }
     })
     const views = treeViews(group, chunks, LOD.broadleaf)
-    return { group, update: views.update, cull: views.cull, clearOverview: views.clearOverview, locate: (tree: number): TreeInstance[] => where[tree]!, destroy() {
+    return { group, samples: chunks[0]?.views ?? [], update: views.update, cull: views.cull, clearOverview: views.clearOverview, locate: (tree: number): TreeInstance[] => where[tree]!, destroy() {
         views.dispose()
         meshes.forEach(mesh => mesh.dispose())
         trunkGeometry.dispose(); farTrunkGeometry.dispose(); distantTrunkGeometry.dispose()

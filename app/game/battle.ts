@@ -2279,11 +2279,13 @@ function work(battle: Battle, s: Soldier, squad: Squad) {
  */
 /** 近くの兵を取り出しておく配列（兵ごとに作り直さず使い回す）。 */
 const nearToSeparate: Soldier[] = []
+const contactDistances2: number[] = []
 /** いちばん大きい兵の体の半径。 */
 const LARGEST_RADIUS = Math.max(...Object.values(UNIT_STATS).flatMap(army => Object.values(army).map(unit => unit.radius)))
 const CONTACT_REACH = Math.max(LARGEST_RADIUS, ...Object.values(UNIT_STATS).map(army => army.pikeman.radius + PIKEMAN.wallMargin))
 
 function separate(battle: Battle, s: Soldier) {
+    if (s.yieldSide) s.yieldSide = 0
     const r = UNIT_STATS[s.owner][s.type].radius
     // 攻撃開始のフレームも対象にし、振り抜き中に振り幅が変わるのを防ぐ。
     const braced = s.state === 'fight' && !s.moving && (!s.swing || s.swing === .45) &&
@@ -2293,13 +2295,13 @@ function separate(battle: Battle, s: Soldier) {
     const reach = braced ? r + LARGEST_RADIUS + PIKEMAN.wallMargin : r + CONTACT_REACH
     // 槍兵は味方をすり抜ける。攻撃の振り幅を決めるときだけ味方も調べる。
     const opponents = !braced && s.type === 'pikeman' ? enemyOf(s.owner) : undefined
-    const count = battle.hash.collectContacts(s, r + 3.5 + PIKEMAN.wallMargin, reach, nearToSeparate, opponents)
+    const count = battle.hash.collectContacts(s, r + 3.5 + PIKEMAN.wallMargin, reach, nearToSeparate, opponents, contactDistances2)
     if (!count) return
     const leaderId = battle.squadById.get(s.squadId)?.leaderId
     let px = 0, py = 0, wx = 0, wy = 0
     for (let k = 0; k < count; k++) {
         const o = nearToSeparate[k]!
-        const dx = s.x - o.x, dy = s.y - o.y, d2 = dx * dx + dy * dy
+        const d2 = contactDistances2[k]!
         // 押し合い用の候補を再利用する。槍兵同士など、すり抜ける味方も含める。
         if (braced && o.owner === s.owner) {
             if (d2 < 6.25 * r * r) s.crowding = Math.max(s.crowding ?? 0, 1 - d2 / (8 * r * r))
@@ -2313,6 +2315,7 @@ function separate(battle: Battle, s: Soldier) {
         const wall = pike && o.type === 'pikeman' && s.type !== 'pikeman'
         const min = r + UNIT_STATS[o.owner][o.type].radius + (wall ? PIKEMAN.wallMargin : 0)
         if (d2 >= min * min) continue
+        const dx = s.x - o.x, dy = s.y - o.y
         const d = Math.sqrt(d2) || .01
         if (wall) {
             // 騎兵の勢いでも抜けられないよう、重なった分をまるごと押し返す。
@@ -2344,7 +2347,15 @@ function separate(battle: Battle, s: Soldier) {
     if (wallLength > wallLimit) { wx *= wallLimit / wallLength; wy *= wallLimit / wallLength }
     px += wx; py += wy
     const nx = Math.max(PLAYABLE_MIN, Math.min(PLAYABLE_MAX, s.x + px)), ny = Math.max(PLAYABLE_MIN, Math.min(PLAYABLE_MAX, s.y + py))
-    if (!impassable(battle, nx, ny)) { s.x = nx; s.y = ny }
+    if (!impassable(battle, nx, ny)) {
+        // Reuse the resolved displacement. A glancing contact turns the shoulders
+        // away from the neighbour without steering the squad or changing aim.
+        if (s.moving && (px * px + py * py) > .0025) {
+            const lateral = (nx - s.x) * Math.cos(s.heading) - (ny - s.y) * Math.sin(s.heading)
+            s.yieldSide = Math.max(-1, Math.min(1, lateral * 2))
+        }
+        s.x = nx; s.y = ny
+    }
 }
 
 function nearestEnemy(battle: Battle, owner: Army, x: number, y: number, radius: number, seenOnly = false) {
@@ -2497,13 +2508,16 @@ function updateSupplies(battle: Battle, dt: number) {
 
 /** 部隊の人数・重心を集計し、持ち場を求める。全滅した部隊は解散する。 */
 function updateSquads(battle: Battle, dt: number) {
-    battle.members.clear()
+    // Keep each squad's backing array between ticks. Refill in soldier order
+    // so leader replacement and slot assignment stay deterministic.
+    for (const list of battle.members.values()) list.length = 0
     for (const s of battle.soldiers) {
         if (s.state === 'dead' || s.desertion) continue
         let list = battle.members.get(s.squadId)
         if (!list) battle.members.set(s.squadId, list = [])
         list.push(s)
     }
+    for (const [id, list] of battle.members) if (!list.length) battle.members.delete(id)
     battle.squads = battle.squads.filter(squad => {
         const list = battle.members.get(squad.id)
         if (list?.length) return true
@@ -2784,10 +2798,13 @@ export function updateBattle(battle: Battle, dt: number) {
         if (enemyFort && s.spottedUntil > battle.time && Math.hypot(s.x - enemyFort.x, s.y - enemyFort.y) < fortVicinityOf(enemyFort.kind)) battle.intruders[enemyFort.owner].push(s)
     }
     // 索敵グリッドを作った時点からの、各軸で最大の移動量。押し合いと隊列の補正も含む。
-    let maxShift = 0
+    let maxShift = 0, expired = false
     for (let i = 0; i < battle.soldiers.length; i++) {
         const s = battle.soldiers[i]!
-        if (s.state === 'dead') continue
+        if (s.state === 'dead') {
+            expired ||= battle.time - s.deathTime > CORPSE_SECONDS
+            continue
+        }
         const x = s.x, y = s.y
         updateSoldier(battle, s, dt, maxShift)
         // 間合いの調整や柵の前での押し合いでは構えを解かない。
@@ -2813,7 +2830,7 @@ export function updateBattle(battle: Battle, dt: number) {
     updateConstructions(battle, dt)
     updateForts(battle, dt, alive)
     // 倒れた兵はしばらく戦場に残してから片付ける。
-    if (battle.soldiers.some(s => s.state === 'dead' && battle.time - s.deathTime > CORPSE_SECONDS)) {
+    if (expired) {
         battle.soldiers = battle.soldiers.filter(s => {
             const keep = s.state !== 'dead' || battle.time - s.deathTime <= CORPSE_SECONDS
             if (!keep) battle.byId.delete(s.id)

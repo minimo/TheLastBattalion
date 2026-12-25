@@ -293,7 +293,10 @@ describe('静止した全景の樹木', () => {
         expect(instances(packed, true)).toEqual(shadows)
         expect(instances(packed)).toEqual(before)
 
-        forest.fell([{ gx: 4, gy: 4 }])
+        expect(forest.fell([{ gx: -123, gy: -456 }])).toBe(false)
+        expect(visible(forest.group)).toEqual(packed)
+        expect(forest.fell([{ gx: 4, gy: 4 }])).toBe(true)
+        expect(forest.fell([{ gx: 4, gy: 4 }])).toBe(false)
         expect(instances(visible(forest.group))).toHaveLength(before.length - 2)
         forest.cull!(camera, sun, light)
         expect(instances(visible(forest.group))).toHaveLength(before.length - 2)

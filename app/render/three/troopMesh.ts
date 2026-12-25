@@ -865,8 +865,11 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                         : v(x + s * a * buildWidth, y + h - slope * d, z + d + slope * h)
                 // Continuous partial rings: the palm closes the inner side.
                 // Stagger the proximal knuckles and taper towards the pinky.
+                // Leave a gap for the nock between index and middle finger.
+                // Hook the fingertips back around the string on the drawing hand.
+                const drawing = bow && i === 1
                 for (let j = 0; j < 4; j++) {
-                    const h = j * 2.28 - 3.45
+                    const h = drawing ? [-4.35, -2.25, -0.25, 3.5][j]! : j * 2.28 - 3.45
                     const size = [0.83, 0.96, 1, 0.94][j]!
                     const curl = j === 0 ? 0.82 : 1
                     const joint = (a: number, d: number, offset: number, dx: number, dz: number, radius: number) =>
@@ -882,13 +885,15 @@ export function buildTroop(r: TroopRig, levels: readonly number[] = [0, 1, 2, 3,
                         joint(4.1, 0.8, 0.38, 1, 0, 1.52),
                         joint(3.75, 4.4, 0.14, 0.67, 0.78, 1.41),
                         joint(-0.45, 5.45, -0.12, -0.2, 1, 1.31),
-                        joint(-3.6 * curl, 3.1, -0.31, -0.85, 0.4, 1.1),
+                        drawing && j > 0
+                            ? joint(-2.4, 0.45, -0.18, -0.92, -0.35, 1.06)
+                            : joint(-3.6 * curl, 3.1, -0.31, -0.85, 0.4, 1.1),
                     ]
                     if (s > 0 === alongShaft) for (const row of rows) row.reverse()
                     patch(rows, finger, [0.68, 1, 0.91, 0.66])
                 }
                 rod(local(-3, 3.5, -1), local(-4.65, 2.3, 3.5), 2.3, 1.85, finger, fine ? 5 : 4)
-                rod(local(-4.65, 2.6, 3), local(-2.55, 0.15, 5.45), 1.9, 1.38, finger, fine ? 5 : 4, true)
+                rod(local(-4.65, 2.6, 3), local(-2.55, drawing ? -1.6 : alongShaft ? 1.1 : 0.15, drawing ? 2.4 : 5.45), 1.9, 1.38, finger, fine ? 5 : 4, true)
             }
         })
     }

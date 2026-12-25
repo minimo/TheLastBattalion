@@ -21,16 +21,29 @@ function atlasRow(angle: number, step: number) {
     return index < 16 ? 64 + index : 104 + index - 16
 }
 
+export type DrawSample = { drawRow: number; drawIncline: number; drawMix: number }
+
 export function aimRows(
     out: { row: number; incline: number; blend: number },
     start: number,
     aim: number,
     progress: number,
     loaded: boolean,
+    detail?: DrawSample,
 ) {
     const pitch = Math.min(Math.PI / 2, Math.max(0, aim))
     const low = pitch <= pitches[1]! ? 0 : pitch <= pitches[2]! ? 1 : 2
-    const step = Math.min(loaded ? full : 4, Math.max(0, Math.round(progress * full)))
+    const key = Math.min(loaded ? full : 4, Math.max(0, progress * full))
+    // Keep the arrow hidden until the hand has reached the string.
+    const step = key > reachString && key < 7 ? reachString : Math.round(key)
+    if (detail && step !== key) {
+        // The two GPU rows already describe pitch. For nearby archers also
+        // interpolate in time, including across the two disjoint atlas ranges.
+        const next = key < step ? step - 1 : step + 1
+        detail.drawRow = start + atlasRow(low, next)
+        detail.drawIncline = start + atlasRow(low + 1, next)
+        detail.drawMix = Math.abs(key - step)
+    }
     out.row = start + atlasRow(low, step)
     out.incline = start + atlasRow(low + 1, step)
     out.blend = Math.fround((pitch - pitches[low]!) / (pitches[low + 1]! - pitches[low]!))

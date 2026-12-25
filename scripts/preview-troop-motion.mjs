@@ -160,7 +160,7 @@ async function player(assets) {
         ground.quaternion.setFromUnitVectors(new T.Vector3(0, 1, 0), new T.Vector3(-gx, 1, -gz).normalize())
         ground.scale.set(Math.hypot(1, gx), 1, Math.hypot(1, gz))
         const run = mode === 'run',
-            moving = run || mode === 'walk'
+            moving = run || mode === 'walk' || mode === 'transition'
         const turns = ['left','right','tightLeft','tightRight']
         for (const id of turns) el(id).disabled = !moving
         if (!moving && turns.includes(route)) el('route').value = 'flat'
@@ -171,7 +171,7 @@ async function player(assets) {
         stride = moving ? strideLength(rig.rider, run, rig.scale) : 0
         prepare = ['attack', 'close'].includes(mode) ? prepareDuration(rig) : 0
         contact = prepare ? contactTime(rig) : 0.2
-        duration = moving ? stride / (rig.rider ? (run ? 20 : 9) : run ? 15 : 6)
+        duration = mode === 'transition' ? 4 : moving ? stride / (rig.rider ? (run ? 20 : 9) : run ? 15 : 6)
             : falling ? 2.4 : mode === 'idle' ? 12.8 : mode === 'tired' ? 2
             : mode === 'deliver' ? 1.6 : contact + (rig.bow ? 0.7 : 0.45)
         s = {
@@ -196,10 +196,12 @@ async function player(assets) {
         const notes = {
             idle: rig.id < 0 ? '納刀して待機' : rig.pike || rig.lancer ? '槍を立てて待機' : rig.bow ? '弓を横に携えて待機' : '呼吸・重心移動・左右の警戒', tired: '疲労時の前傾と息継ぎ',
             close: '密集時の攻撃', build: '建設・修理', demolish: '解体', deliver: '腰袋を取る → 手渡す',
-            block: '盾受け', hit: '右から被弾', hitLeft: '左から被弾',
+            block: '盾受け', hitFront: '正面から被弾', hitRear: '背後から被弾', hit: '右から被弾', hitLeft: '左から被弾',
         }
         el('impact').textContent = falling ? '倒れた姿勢で止める' : moving ? '命中で止める' : notes[mode] ? '要所で止める' : rig.bow ? '発射で止める' : '命中で止める'
-        el('note').textContent = moving
+        el('note').textContent = mode === 'transition'
+            ? (rig.pike || rig.lancer || rig.type === 'infantry' ? '発進 → 加速・構え → すれ違い → 武器を戻して停止' : '発進 → 加速 → すれ違い → 停止')
+            : moving
             ? '1周期 ' + (stride / METER).toFixed(2) + ' m　／　1マス 25 cm'
             : falling ? (rig.rider ? '乗騎と共に横転' : '被弾 → 転倒 → 静止') : notes[mode] ?? (rig.bow
               ? '弓を起こす → 矢をつがえる → 引き絞る → 発射'
@@ -213,11 +215,23 @@ async function player(assets) {
     // receives the actual world path, heading, ground height and gait.
     function sample(cycle, warmup = false) {
         const t = cycle % 1
-        s.gait = cycle * stride
+        // Integrate the same cosine speed used for the walk/run threshold.
+        const changing = mode === 'transition'
+        const mean = rig.rider ? 10 : 7.5
+        const u = Math.max(0, Math.min(1, (t - 0.1) / 0.8))
+        const phase = 2 * Math.PI * u
+        s.gait = changing ? duration * 0.8 * mean * (Math.floor(cycle) + u - Math.sin(phase) / (2 * Math.PI)) : cycle * stride
+        if (changing) {
+            s.moving = u > 0 && u < 1
+            s.state = s.moving ? 'advance' : 'hold'
+            const ready = Math.max(0, Math.min(1, (t - 0.21) / 0.17, (0.79 - t) / 0.17))
+            s.weaponReady = rig.lancer || rig.pike || rig.type === 'infantry' ? ready : 0
+            s.yieldSide = Math.max(0, 1 - Math.abs(t - 0.5) * 10)
+        }
         s.heading = radius ? s.gait / radius : 0
         s.x = radius ? radius * (1 - Math.cos(s.heading)) : 0
         s.y = radius ? radius * Math.sin(s.heading) : s.gait
-        const speed = stride / duration
+        const speed = changing ? mean * (1 - Math.cos(phase)) : stride / duration
         s.vx = speed * Math.sin(s.heading)
         s.vy = speed * Math.cos(s.heading)
         const striking = ['attack', 'build', 'demolish', 'close'].includes(mode)
@@ -229,6 +243,10 @@ async function player(assets) {
                 side: mode === 'deathLeft' ? -1 : mode === 'deathRight' ? 1 : 0}
         }
         if (mode === 'deliver') s.deliveryStart = start
+        if (['hitFront','hitRear'].includes(mode)) {
+            s.state = 'hold'
+            s.impact = {time: start + 0.1, side: 0, front: mode === 'hitRear' ? -1 : 1, shield: false}
+        }
         if (['block','hit','hitLeft'].includes(mode)) {
             s.state = 'hold'
             s.impact = {time: start + 0.1, side: mode === 'hitLeft' ? -1 : 1, shield: mode === 'block'}
@@ -260,7 +278,12 @@ async function player(assets) {
     function draw() {
         const t = clock % 1
         // A scrub can start mid-stance. Replay from the previous landing.
-        if (seek && clock > 0 && s.moving && level < 3) {
+        if (seek && mode === 'transition') {
+            // Recreate the two changes of stride when seeking in either direction.
+            s = { ...s }
+            const start = Math.floor(clock)
+            for (let i = 0; start + i / 96 < clock; i++) sample(start + i / 96)
+        } else if (seek && clock > 0 && s.moving && level < 3) {
             // A slider change can arrive before the first animation frame.
             // Anchor the opening stance exactly as ordinary playback does.
             if (!radius || clock <= 30 / 48) sample(0)
@@ -344,10 +367,10 @@ output{min-width:42px;font-variant-numeric:tabular-nums}section{width:100%;color
 <header><h1><small>THE LAST BATTALION</small>部隊の動作確認</h1>
 <select aria-label="陣営" id="owner"><option value="player">人間軍</option><option value="cpu">魔王軍</option></select>
 <select aria-label="兵種" id="unit"><option value="infantry">重装歩兵</option><option value="pikeman">槍兵</option><option value="archer">弓兵</option><option value="supply">補給兵</option><option value="engineer">工兵</option><option value="cavalry">騎兵</option><option value="scout">偵察兵</option></select>
-<select aria-label="動作" id="mode"><option value="walk">歩行</option><option value="run">走行</option><option value="idle">待機・警戒</option><option value="tired">疲労</option><option id="attack" value="attack">攻撃</option>
+<select aria-label="動作" id="mode"><option value="walk">歩行</option><option value="run">走行</option><option value="transition">加減速・持ち替え</option><option value="idle">待機・警戒</option><option value="tired">疲労</option><option id="attack" value="attack">攻撃</option>
 <option id="close" value="close">密集時の攻撃</option><option id="block" value="block">盾受け</option>
 <option id="build" value="build">建設</option><option id="demolish" value="demolish">解体</option>
-<option id="deliver" value="deliver">補給</option><option value="hitLeft">左から被弾</option><option value="hit">右から被弾</option>
+<option id="deliver" value="deliver">補給</option><option value="hitFront">正面から被弾</option><option value="hitRear">背後から被弾</option><option value="hitLeft">左から被弾</option><option value="hit">右から被弾</option>
 <option value="death">戦死・正面から</option><option value="deathRear">戦死・背後から</option>
 <option value="deathLeft">戦死・左から</option><option value="deathRight">戦死・右から</option></select>
 <select aria-label="地形と進路" id="route"><option value="flat">平地</option><option value="up">上り 10°</option><option value="down">下り 10°</option><option value="cross">横傾斜 10°</option><option id="left" value="left">左旋回</option><option id="right" value="right">右旋回</option>
